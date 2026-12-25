@@ -1,0 +1,30 @@
+#!/usr/bin/env dotslash
+{
+  "name": "dprint",
+  "platforms": {
+    "linux-x86_64": {
+      "size": 11925670,
+      "hash": "sha256",
+      "digest": "ad35291c4ebbb00541464f74ad47691e265e8d096f17d6a47ad32f853a75ab2b",
+      "format": "zip",
+      "path": "dprint",
+      "providers": [
+        {
+          "url": "https://github.com/dprint/dprint/releases/download/0.67.2/dprint-x86_64-unknown-linux-gnu.zip"
+        }
+      ]
+    },
+    "linux-aarch64": {
+      "size": 10568453,
+      "hash": "sha256",
+      "digest": "8044ecff93d4e2f1f4c1bc54eef59d2b2a6dbf04d2f7a1c363b7bc13726eaee6",
+      "format": "zip",
+      "path": "dprint",
+      "providers": [
+        {
+          "url": "https://github.com/dprint/dprint/releases/download/0.67.2/dprint-aarch64-unknown-linux-gnu.zip"
+        }
+      ]
+    }
+  }
+}

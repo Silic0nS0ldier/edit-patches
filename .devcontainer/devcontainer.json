@@ -1,0 +1,21 @@
+{
+    "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+    "features": {
+        "./feature-bazel": {},
+        "ghcr.io/devcontainers/features/github-cli:1": {}
+    },
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "bazelbuild.vscode-bazel",
+                "dprint.dprint"
+            ],
+            "settings": {
+                "bazel.codeLens.enable": true,
+                "bazel.lsp.command": "starpls",
+                "bazel.lsp.args": ["server"],
+                "editor.defaultFormatter": "dprint.dprint"
+            }
+        }
+    }
+}

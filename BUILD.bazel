@@ -1,0 +1,122 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+exports_files([
+    "MODULE.aspect",
+] + glob([
+    "*.axl",
+    "lib/*.axl",
+]))
+
+filegroup(
+    name = "module",
+    srcs = ["MODULE.aspect"] + glob([
+        "*.axl",
+        "lib/*.axl",
+    ]),
+)
+
+config_setting(
+    name = "linux_aarch64",
+    constraint_values = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:linux",
+    ],
+)
+
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+)
+
+config_setting(
+    name = "macos_aarch64",
+    constraint_values = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:macos",
+    ],
+)
+
+config_setting(
+    name = "macos_x86_64",
+    constraint_values = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:macos",
+    ],
+)
+
+alias(
+    name = "aspect_cli",
+    actual = select({
+        ":linux_aarch64": "@aspect_cli_linux_aarch64//file",
+        ":linux_x86_64": "@aspect_cli_linux_x86_64//file",
+        ":macos_aarch64": "@aspect_cli_macos_aarch64//file",
+        ":macos_x86_64": "@aspect_cli_macos_x86_64//file",
+    }),
+)
+
+alias(
+    name = "git",
+    actual = select({
+        ":linux_aarch64": "@git_linux_aarch64//:bin/git",
+        ":linux_x86_64": "@git_linux_x86_64//:bin/git",
+        ":macos_aarch64": "@git_macos_aarch64//:bin/git",
+        ":macos_x86_64": "@git_macos_x86_64//:bin/git",
+    }),
+)
+
+alias(
+    name = "git_dist",
+    actual = select({
+        ":linux_aarch64": "@git_linux_aarch64//:dist",
+        ":linux_x86_64": "@git_linux_x86_64//:dist",
+        ":macos_aarch64": "@git_macos_aarch64//:dist",
+        ":macos_x86_64": "@git_macos_x86_64//:dist",
+    }),
+)
+
+sh_test(
+    name = "integration_test",
+    timeout = "long",
+    srcs = ["tests/integration.sh"],
+    args = [
+        "$(rootpath :aspect_cli)",
+        "$(rootpath :git)",
+        "$(rootpath @zip)",
+    ],
+    data = [
+        ":aspect_cli",
+        ":git",
+        ":git_dist",
+        ":module",
+        "@zip",
+    ],
+    use_bash_launcher = True,
+)
+
+sh_test(
+    name = "unit_test",
+    size = "small",
+    srcs = ["tests/unit.sh"],
+    args = ["$(rootpath :aspect_cli)"],
+    data = [
+        ":aspect_cli",
+        ":module",
+    ] + glob([".aspect/*.axl"]),
+    use_bash_launcher = True,
+)
+
+sh_test(
+    name = "docs_test",
+    size = "small",
+    srcs = ["tests/docs.sh"],
+    args = ["$(rootpath :aspect_cli)"],
+    data = [
+        "docs/commands.md",
+        ":aspect_cli",
+        ":module",
+    ] + glob([".aspect/*.axl"]),
+    use_bash_launcher = True,
+)

@@ -1,0 +1,193 @@
+"""Worktrees which are kept for editing to be completed by a later command."""
+
+load("./applying.axl", "apply_patches", "conflicting_files")
+load("./caches.axl", "SESSION_FILE", "cache_root")
+load("./editing.axl", "operation_in_progress", "require_finished")
+load("./errors.axl", "EXIT_CONFLICT")
+load("./export.axl", "Edit", "ListOptions", "export_patches")
+load("./instructions.axl", "program_name")
+load("./patches.axl", "PatchDir", "PatchSet", "read_patches")
+load("./shell.axl", "shell_quote")
+load("./sources.axl", "Source", "SourceType")
+load("./versions.axl", "VersionBump")
+load("./working_dir.axl", "BRANCH_NAME", "WorkingDir", "editing_dir", "prepare")
+
+# To be increased when sessions which were saved before can no longer be finished.
+_SESSION_FORMAT = 2
+
+def _save_session(ctx: TaskContext, session: str, edit: Edit, working_dir: WorkingDir, patch_set: PatchSet):
+    source = edit.source
+    options = edit.options
+    ctx.std.fs.write(session + "/" + SESSION_FILE, json.encode({
+        "format": _SESSION_FORMAT,
+        "type": source.type.value,
+        "location": source.location,
+        "ref": source.ref,
+        "sub_dir": source.sub_dir,
+        "working_dir": working_dir.dir,
+        "working_sub_dir": working_dir.sub_dir,
+        "base_commit": working_dir.base_commit,
+        "patch_dir": edit.patch_dir.path,
+        "only": edit.patch_dir.only,
+        "target": edit.target,
+        "bump": [edit.bump.old, edit.bump.new] if edit.bump != None else None,
+        "original": patch_set.original,
+        "staged": patch_set.staged,
+        "update_patch_lists": options.update,
+        "instructions": options.instructions,
+        "rules": options.rules,
+        "files": options.files,
+    }))
+
+def _load_session(ctx: TaskContext) -> (str, dict[str, typing.Any]):
+    session = ctx.std.fs.try_canonicalize(ctx.args.session)
+    if session == None or not ctx.std.fs.exists(session + "/" + SESSION_FILE):
+        ctx.std.process.exit(1, "Not an edit-patches session: " + ctx.args.session)
+    return session, json.decode(ctx.std.fs.read_to_string(session + "/" + SESSION_FILE))
+
+def new_session(ctx: TaskContext) -> str:
+    """A directory which outlives this task only once there is something to continue from."""
+    sessions = cache_root(ctx) + "/sessions"
+    ctx.std.fs.create_dir_all(sessions)
+    session = ctx.std.fs.mkdtemp(prefix = "session-", parent = sessions)
+
+    def discard_unless_saved():
+        if ctx.std.fs.exists(session) and not ctx.std.fs.exists(session + "/" + SESSION_FILE):
+            ctx.std.fs.remove_dir_all(session)
+
+    ctx.defer(discard_unless_saved)
+    return session
+
+def start_session(ctx: TaskContext, edit: Edit, patch_set: PatchSet, previous: Source | None, finish: bool) -> int:
+    """Leaves the source for editing, or exports at once if `finish` and nothing conflicts."""
+    session = new_session(ctx)
+    working_dir = prepare(ctx, edit.source, session)
+    applied = apply_patches(ctx, working_dir, patch_set, edit.source, previous)
+    if not applied and not operation_in_progress(ctx, working_dir):
+        fail("git am failed without leaving anything to resolve.")
+    if applied and finish:
+        export_patches(ctx, edit, working_dir, patch_set.original, patch_set.staged)
+        return 0
+    _save_session(ctx, session, edit, working_dir, patch_set)
+
+    ctx.std.io.stdout.write("\n".join([
+        "status: " + ("ready" if applied else "conflict"),
+        "session: " + session,
+        "worktree: " + editing_dir(working_dir),
+        "base: " + working_dir.base_commit,
+        "",
+        _continuation_advice(ctx, session, working_dir, applied, [] if applied else conflicting_files(ctx, working_dir)),
+        "",
+    ]))
+    return 0 if applied else EXIT_CONFLICT
+
+def export_from_shell(ctx: TaskContext, session: str, edit: Edit, working_dir: WorkingDir, patch_set: PatchSet):
+    """Exports what was edited in a shell, which is kept as a session should that fail."""
+    _save_session(ctx, session, edit, working_dir, patch_set)
+
+    def advise_if_kept():
+        if ctx.std.fs.exists(session):
+            print("Your changes were not exported, but kept in %s" % editing_dir(working_dir))
+            print("Once resolved, export them with: %s edit-patches finish --session=%s" % (program_name(ctx), shell_quote(session)))
+            print("Or discard them with: %s edit-patches abort --session=%s" % (program_name(ctx), shell_quote(session)))
+
+    ctx.defer(advise_if_kept)
+    export_patches(ctx, edit, working_dir, patch_set.original, patch_set.staged)
+    ctx.std.fs.remove_dir_all(session)
+
+def _continuation_advice(ctx: TaskContext, session: str, working_dir: WorkingDir, applied: bool, conflicting: list[str]) -> str:
+    git = "git -C " + shell_quote(editing_dir(working_dir))
+    steps = []
+    if not applied:
+        steps.append("""%s
+Continue with the remaining patches once done, and repeat this until no conflicts are
+left:
+
+  %s am --show-current-patch=diff
+  %s add --all
+  %s am --continue
+
+If the source already has all changes of the patch, drop it instead:
+
+  %s am --skip""" % (
+            """A patch conflicts with changes in the source. Resolve this in these files, where markers
+show the changes of both:
+
+%s
+""" % "\n".join(["  " + working_dir.dir + "/" + file for file in conflicting]) if conflicting else "A patch does not apply. Edit the source to include its changes.",
+            git,
+            git,
+            git,
+            git,
+        ))
+    steps += [
+        """Edit the source in the worktree above, and commit the changes. Each commit after the
+base becomes a patch, named after its subject:
+
+  %s add --all
+  %s commit -m "Describe the patch"
+
+To change an existing patch instead, amend its commit:
+
+  %s log --oneline %s..
+  %s commit --all --fixup=COMMIT
+  GIT_SEQUENCE_EDITOR=true %s rebase -i --autosquash %s""" % (
+            git,
+            git,
+            git,
+            working_dir.base_commit,
+            git,
+            git,
+            working_dir.base_commit,
+        ),
+        """Then export the patches, from the directory this command was run in:
+
+  %s edit-patches finish --session=%s""" % (program_name(ctx), shell_quote(session)),
+        """Or discard the changes:
+
+  %s edit-patches abort --session=%s""" % (program_name(ctx), shell_quote(session)),
+    ]
+    return "\n\n".join(steps)
+
+def finish_session(ctx: TaskContext) -> int:
+    """Implements `edit-patches finish`."""
+    session, data = _load_session(ctx)
+    if data.get("format") != _SESSION_FORMAT:
+        ctx.std.process.exit(1, "%s was started by another version of edit-patches, which has to finish it. The changes are in %s." % (session, data["working_dir"]))
+    edit = Edit(
+        source = Source(
+            type = SourceType(data["type"]),
+            location = data["location"],
+            ref = data["ref"],
+            sub_dir = data["sub_dir"],
+        ),
+        patch_dir = PatchDir(path = data["patch_dir"], only = data["only"]),
+        target = data["target"],
+        bump = VersionBump(old = data["bump"][0], new = data["bump"][1]) if data["bump"] != None else None,
+        options = ListOptions(
+            update = data["update_patch_lists"],
+            instructions = data["instructions"],
+            rules = data["rules"],
+            files = data["files"],
+        ),
+    )
+    working_dir = WorkingDir(
+        dir = data["working_dir"],
+        root = data["working_dir"],
+        base_commit = data["base_commit"],
+        branch = BRANCH_NAME,
+        sub_dir = data["working_sub_dir"],
+    )
+    require_finished(ctx, working_dir)
+    if read_patches(ctx, edit.patch_dir.path, edit.patch_dir.only) != data["original"]:
+        ctx.std.process.exit(1, "%s changed since the session started; abort and start again." % edit.patch_dir.path)
+    export_patches(ctx, edit, working_dir, data["original"], data["staged"])
+    ctx.std.fs.remove_dir_all(session)
+    return 0
+
+def abort_session(ctx: TaskContext) -> int:
+    """Implements `edit-patches abort`."""
+    session, _ = _load_session(ctx)
+    ctx.std.fs.remove_dir_all(session)
+    print("Discarded " + session)
+    return 0

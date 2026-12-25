@@ -1,0 +1,225 @@
+"""Tests of what does not take Git, archives or a workspace. For the rest see tests/integration.sh."""
+
+load("feature.axl", "PATCH_CONFLICT_PATTERN")
+load("lib/archives.axl", "integrity")
+load("lib/bazel_files.axl", "parse_file", "referenced_files")
+load("lib/caches.axl", "cache_key")
+load("lib/errors.axl", "UsageError")
+load("lib/instructions.axl", "instructions_source", "parse_instructions")
+load("lib/partial_clones.axl", "affected_paths", "same_commit")
+load("lib/patches.axl", "is_binary_patch", "match_renames", "same_patch")
+load("lib/shell.axl", "shell_quote", "shell_split")
+load("lib/sources.axl", "Source", "SourceType", "infer_old_version", "normalize_sub_dir", "same_repository", "without_credentials")
+load("lib/starlark.axl", "call_names", "literals")
+load("lib/versions.axl", "VersionBump", "base_version", "named_version", "replace_version")
+
+def _equal(actual, expected):
+    if actual != expected:
+        fail("expected %r, got %r" % (expected, actual))
+
+def _parse(text: str):
+    return parse_file("/ws", "/ws/MODULE.bazel", text, [])
+
+def _test_shell():
+    for word in ["plain", "", "two words", "it's", "a\"b", "back\\slash", "$HOME", "é"]:
+        _equal(shell_split(shell_quote(word)), [word])
+    _equal(shell_split("a  'b c'\"d\" e\\ f"), ["a", "b cd", "e f"])
+    _equal(shell_quote("--a=b/c:d"), "--a=b/c:d")
+
+def _test_versions():
+    bump = VersionBump(old = "1.2", new = "2.0")
+    for before, after in {
+        "v1.2/foo-1.2.tar.gz": "v2.0/foo-2.0.tar.gz",
+        "1.2.3": "1.2.3",
+        "11.2": "11.2",
+        "0.1.2": "0.1.2",
+        "1.20": "1.20",
+        "1.2-rc1": "2.0-rc1",
+        "none": "none",
+    }.items():
+        _equal(replace_version(before, bump), after)
+    _equal(replace_version("1.2", None), "1.2")
+    _equal(base_version("1.2.bcr.3"), "1.2")
+    _equal([named_version(name) for name in ["1.2", "v1.2", "vendored", "mod", ""]], ["1.2", "1.2", "", "", ""])
+
+def _test_sources():
+    _equal(without_credentials("https://user:p@ss@example.com/a@b"), "https://example.com/a@b")
+    _equal(without_credentials("git@example.com:a/b"), "git@example.com:a/b")
+    _equal(normalize_sub_dir("./a//b/"), "a/b")
+    for path in ["/a", "a/../b"]:
+        error, _ = catch(normalize_sub_dir, path, types = [UsageError])
+        _equal(error != None, True)
+    source = Source(type = SourceType("git"), location = "https://example.com/1.0", ref = "v1.0", sub_dir = "")
+    _equal(infer_old_version(source, ["", "3.0", "1.0"], "2.0"), "1.0")
+    _equal(infer_old_version(source, ["1.0"], "1.0"), None)
+
+def _test_repositories():
+    for other in ["https://user:secret@Example.com/a/b/", "git@example.com:a/b.git", "ssh://git@example.com/a/b"]:
+        _equal(same_repository("https://example.com/a/b.git", other), True)
+    for other in ["https://example.com/fork/b", "https://example.org/a/b", "/a/b"]:
+        _equal(same_repository("https://example.com/a/b.git", other), False)
+    _equal(same_repository("file:///a/b", "/a/b"), True)
+    _equal(same_repository("/a/b", "a/b"), False)
+
+def _test_instructions():
+    instructions = parse_instructions("#   my-aspect edit-patches git --patch-dir=a --repo 'b c' --ref=v1 --patch=x.patch --patch=y.patch")
+    _equal(instructions.options["patch"], ["x.patch", "y.patch"])
+    _equal(instructions_source(instructions).location, "b c")
+    _equal(parse_instructions("# See edit-patches git for details"), None)
+
+    # What is closest to the list counts, rather than what was left above it.
+    patch_list = _parse("""\
+# aspect edit-patches git --patch-dir=a --repo=old --ref=v0
+# To edit these patches, run from the workspace root:
+#   aspect edit-patches git --patch-dir=a --repo=new --ref=v1
+patches = []
+""").lists[0]
+    _equal(instructions_source(patch_list.instructions).ref, "v1")
+    _equal("--ref=v1" in patch_list.command.text, True)
+
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    for ref, expected in {commit.upper(): commit, "V1-ABC": "V1-ABC"}.items():
+        _equal(instructions_source(parse_instructions("# edit-patches git --patch-dir=a --repo=b --ref=" + ref)).ref, expected)
+
+def _test_parser():
+    file = _parse("""\
+x = "patches = [" # patches = ["comment"]
+'''
+patches = ["docstring"]
+'''
+y = r"\\" + 'a\\'b'
+foo(
+    name = "foo",
+    # first
+    patches = [  # heading
+        # about a
+        "//:a.patch",  # trailing
+        Label("//:b.patch"),
+        # footer
+    ],
+    urls = ["one", "two"],
+    other = [CONSTANT],
+)
+FOO_PATCHES = ["//:c.patch"] + OTHERS
+bar(patches = [p for p in PATCHES])
+""")
+    _equal([patch_list.line for patch_list in file.lists], [9, 18, 19])
+    body = file.lists[0].body
+    _equal([element.value for element in body.elements], ["//:a.patch", "//:b.patch"])
+    _equal([body.heading, body.footer, body.elements[0].above, body.elements[0].trailing], [
+        ["# heading"],
+        ["# footer"],
+        ["# about a"],
+        ["# trailing"],
+    ])
+    _equal([patch_list.body.literal for patch_list in file.lists], [True, True, False])
+    call = file.lists[0].call
+    _equal([call_names(call), literals(call, "urls"), literals(call, "other")], [["foo"], ["one", "two"], []])
+    _equal(file.lists[1].call, None)
+
+def _test_windows_line_endings():
+    comment = "# aspect edit-patches git --patch-dir=a"
+    text = "foo(\r\n    " + comment + "\r\n    patches = [],\r\n)\r\n"
+    command = _parse(text).lists[0].command
+    _equal(text[command.start:command.end], comment)
+
+def _test_patches():
+    old = "From 1\nSubject: [PATCH] a\n\ndiff --git a/f b/f\nindex 1234567..abcdef0 100644\n@@ -1 +1 @@\n-a\n+b\n"
+    _equal(same_patch(old, old.replace("1234567..abcdef0", "12345678..abcdef01")), True)
+    _equal(same_patch(old, old.replace("1234567", "7654321")), False)
+    _equal(same_patch(old, old.replace("@@ -1 +1 @@", "@@ -2 +2 @@")), False)
+    other = old.replace("+b", "+c")
+    _equal(match_renames({"a": old, "b": other}, {"1": other, "2": old}), {"a": "2", "b": "1"})
+    _equal(is_binary_patch(old), False)
+    _equal(is_binary_patch("From 1\nSubject: [PATCH] Reject GIT binary patch\n\ndiff --git a/f b/f\n@@ -1 +1 @@\n+Binary files a/x and b/x differ\n"), False)
+    _equal(is_binary_patch("diff --git a/f.bin b/f.bin\nindex 1234567..abcdef0 100644\nGIT binary patch\nliteral 0\n"), True)
+    _equal(is_binary_patch("diff --git a/f.bin b/f.bin\nindex 1234567..abcdef0 100644\nBinary files a/f.bin and b/f.bin differ\n"), True)
+    _equal(is_binary_patch("Binary files a/f.bin and b/f.bin differ\n"), True)
+
+def _test_affected_paths():
+    _equal(
+        affected_paths({"a.patch": "--- a/dir/f.txt\n+++ b/dir/f.txt\n"}, "sub"),
+        [".gitattributes", "sub/.gitattributes", "sub/dir/.gitattributes", "sub/dir/f.txt"],
+    )
+    _equal(
+        affected_paths({"a.patch": "diff --git a/dir/run.sh b/dir/run.sh\nold mode 100644\nnew mode 100755\n"}, ""),
+        [".gitattributes", "dir/.gitattributes", "dir/run.sh"],
+    )
+    _equal(
+        affected_paths({"a.patch": "diff --git \"a/dir/\\303\\251.sh\" \"b/dir/\\303\\251.sh\"\nold mode 100644\nnew mode 100755\n"}, ""),
+        None,
+    )
+    _equal(
+        affected_paths({"a.patch": "--- \"a/dir/\\303\\251.txt\"\n+++ \"b/dir/\\303\\251.txt\"\n"}, ""),
+        None,
+    )
+    _equal(
+        affected_paths({"a.patch": "rename from \"old/\\tname\"\nrename to \"new/name\"\n"}, ""),
+        None,
+    )
+
+def _test_referenced_files(ctx: TaskContext):
+    text = """\
+# Don't flip quote parity!
+load('//deps:foo.bzl', 'foo')  # load('//deps:commented.bzl', 'x')
+x = '"'
+load("//deps:bar.bzl", "bar")
+include("//sub/MODULE.bazel")
+"""
+    _equal(
+        referenced_files(ctx, "/ws", "/ws/MODULE.bazel", text, []),
+        ["/ws/deps/foo.bzl", "/ws/deps/bar.bzl", "/ws/sub/MODULE.bazel"],
+    )
+
+def _test_same_commit(ctx: TaskContext):
+    full = Source(type = SourceType("git"), location = "https://example.com/repo.git", ref = "0123456789abcdef0123456789abcdef01234567", sub_dir = "")
+    short = Source(type = SourceType("git"), location = "https://example.com/repo.git", ref = "01234567", sub_dir = "")
+    _equal(same_commit(ctx, short, full), True)
+    _equal(same_commit(ctx, full, short), True)
+
+def _test_checksums():
+    _equal(cache_key("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d")
+    _equal(integrity("sha256", "00ff"), "sha256-AP8=")
+
+def _test_conflict_tip():
+    for line in [
+        "Error in patch: Error applying patch third_party/foo/0001-Edit-ten.patch: in patch applied to /out/a.txt: could not apply patch",
+        "ERROR: Error computing the main repository mapping: Error applying patch /ws/a b/x.patch: in patch applied to /out/a.txt",
+    ]:
+        _equal(bazel.output.pattern_matches(PATCH_CONFLICT_PATTERN, line), True)
+    _equal(bazel.output.pattern_matches(PATCH_CONFLICT_PATTERN, "Applying patch foo/x.patch"), False)
+
+_TESTS = {
+    "affected paths": _test_affected_paths,
+    "checksums": _test_checksums,
+    "conflict tip": _test_conflict_tip,
+    "instructions": _test_instructions,
+    "parser": _test_parser,
+    "patches": _test_patches,
+    "repositories": _test_repositories,
+    "shell": _test_shell,
+    "sources": _test_sources,
+    "versions": _test_versions,
+    "windows line endings": _test_windows_line_endings,
+}
+
+def _impl(ctx: TaskContext) -> int | TaskConclusion:
+    tests = _TESTS | {
+        "referenced files": lambda: _test_referenced_files(ctx),
+        "same commit": lambda: _test_same_commit(ctx),
+    }
+    failed = []
+    for name, test in tests.items():
+        error, _ = catch(test)
+        print("%s %s%s" % (ctx.console.mark("failed" if error else "passed"), name, ": " + error.message if error else ""))
+        if error:
+            failed.append(name)
+    if failed:
+        return TaskConclusion(exit_code = 1, text = "%d of %d failed" % (len(failed), len(tests)))
+    return 0
+
+unit_test = task(
+    implementation = _impl,
+    summary = "Run the unit tests of edit-patches.",
+    category = "Development",
+)

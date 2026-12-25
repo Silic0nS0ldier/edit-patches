@@ -1,0 +1,316 @@
+"""Turns the commits of a worktree back into patches, and stores them."""
+
+load("./archives.axl", "archive_digest")
+load("./bazel_files.axl", "load_files", "with_package")
+load("./commits.axl", "commits_outside", "is_tag", "new_base", "own_commits", "tag_at")
+load("./errors.axl", "UserError")
+load("./instructions.axl", "edit_command")
+load("./labels.axl", "find_workspace_root")
+load("./list_updates.axl", "Fetched", "VersionChange", "plan_updates")
+load("./messages.axl", "begin", "info", "warn")
+load("./patch_lists.axl", "missing_references")
+load("./patches.axl", "PatchDir", "match_renames", "read_patches", "require_readable", "same_patch")
+load("./paths.axl", "dirname", "temporary_dir")
+load("./process.axl", "capture", "run")
+load("./sources.axl", "Source", "SourceType", "at_version")
+load("./versions.axl", "VersionBump", "replace_version")
+load("./working_dir.axl", "WorkingDir")
+
+# How the lists referencing the patch set are maintained.
+ListOptions = record(
+    update = bool,
+    instructions = bool,
+    rules = list[str],
+    files = list[str],
+)
+
+Edit = record(
+    source = Source,
+    patch_dir = PatchDir,
+    # Where the patches are exported to, usually the same directory.
+    target = str,
+    # Set when moving to another version.
+    bump = VersionBump | None,
+    options = ListOptions,
+)
+
+def upgraded_directory(ctx: TaskContext, path: str, bump: VersionBump) -> str:
+    """Where a patch directory which is named after a version goes, leaving alone what holds the workspace."""
+    root = find_workspace_root(ctx, path) or dirname(path)
+    return root + replace_version(path.removeprefix(root), bump)
+
+def upgrade_edit(ctx: TaskContext, source: Source, patch_dir: PatchDir, bump: VersionBump, options: ListOptions) -> Edit:
+    """The edit which moves patches from the source they are for to another version."""
+    return Edit(
+        source = at_version(source, bump),
+        patch_dir = patch_dir,
+        target = upgraded_directory(ctx, patch_dir.path, bump),
+        bump = bump,
+        options = options,
+    )
+
+# Settings which would otherwise make exported patches depend on who exports them.
+EXPORT_CONFIG = [
+    "diff.algorithm=default",
+    "diff.context=3",
+    "diff.interHunkContext=0",
+    "diff.renames=true",
+    "diff.noprefix=false",
+    "diff.mnemonicPrefix=false",
+    "diff.indentHeuristic=true",
+    "diff.orderFile=/dev/null",
+    "diff.relative=false",
+    "diff.submodule=short",
+    "diff.suppressBlankEmpty=false",
+    "core.quotePath=true",
+    "format.noprefix=false",
+    "format.from=false",
+    "format.signOff=false",
+    "format.useAutoBase=false",
+    "format.coverLetter=false",
+    "format.encodeEmailHeaders=true",
+    "format.filenameMaxLength=64",
+    "format.mboxrd=false",
+    "format.subjectPrefix=PATCH",
+    "format.suffix=.patch",
+    "i18n.logOutputEncoding=UTF-8",
+]
+
+EXPORT_FLAGS = [
+    "--quiet",
+    "--no-signature",
+    "--zero-commit",
+    "--no-numbered",
+    "--no-attach",
+    "--no-thread",
+    "--no-add-header",
+    "--no-to",
+    "--no-cc",
+    "--no-notes",
+]
+
+def export_range(ctx: TaskContext, working_dir: WorkingDir, base: str) -> str:
+    """Exports the commits since `base` to a new temporary directory."""
+    export_dir = temporary_dir(ctx, "edit-patches-export-")
+    argv = []
+    for setting in EXPORT_CONFIG:
+        argv += ["-c", setting]
+    argv += ["format-patch"] + EXPORT_FLAGS
+    if working_dir.sub_dir != "":
+        argv.append("--relative=" + working_dir.sub_dir)
+    argv += [base + ".." + working_dir.branch, "-o", export_dir]
+    run(ctx, "git", argv, working_dir.dir)
+    return export_dir
+
+def _is_git_name(name: str) -> bool:
+    return name[:4].isdigit() and name[4:5] == "-"
+
+def name_patches(only: list[str], bump: VersionBump | None, old: dict[str, str], exported: dict[str, str]) -> dict[str, str]:
+    """Maps the names Git gave the exported patches to the names to store them under.
+
+    Names which Git gives follow the position and subject of a commit. Any other name was
+    chosen by someone and may well be referred to, so is kept so long as sorting the
+    names still gives the order in which the patches apply.
+    """
+    previous = {new: name for name, new in match_renames(old, exported).items()}
+    unused = [name for name in only if name not in old]
+    names = []
+    for git_name in sorted(exported.keys()):
+        name = previous.get(git_name)
+        if name == None and unused:
+            name = unused.pop(0)
+        if name == None or _is_git_name(name):
+            name = git_name
+        names.append(replace_version(name, bump))
+    if sorted(names) != names or len({name: True for name in names}) != len(names):
+        names = sorted(exported.keys())
+    return dict(zip(sorted(exported.keys()), names))
+
+def _exported_source(ctx: TaskContext, source: Source, working_dir: WorkingDir, base: str) -> Source:
+    """The source to edit the exported patches from, pinned so that it cannot move."""
+    if source.type == SourceType("archive"):
+        return source
+    ref = tag_at(ctx, working_dir.dir, base)
+    if base == working_dir.base_commit and (source.ref == base or is_tag(ctx, working_dir.dir, source.ref)):
+        ref = source.ref
+    return Source(type = source.type, location = source.location, ref = ref, sub_dir = source.sub_dir)
+
+def _moved_path(edit: Edit, path: str) -> str:
+    """Where a file is once the patches have been moved, which takes along the rest of their directory."""
+    source = edit.patch_dir.path + "/"
+    if edit.patch_dir.only or not path.startswith(source):
+        return path
+    return edit.target + "/" + path.removeprefix(source)
+
+def plan_lists(ctx: TaskContext, edit: Edit, source: Source, names: list[str], renames: dict[str, str], fetched: Fetched | None = None) -> (dict[str, str], bool):
+    """Computes the updates to patch lists, and whether any list holds the patches.
+
+    What names the version is only updated once the source of the new one was fetched.
+    """
+    options = edit.options
+    root = find_workspace_root(ctx, edit.patch_dir.path)
+    if not options.update or root == None:
+        return {}, True
+    command = None
+    if options.instructions:
+        only = (names or edit.patch_dir.only) if edit.patch_dir.only else []
+        relative = [_moved_path(edit, file).removeprefix(root + "/") for file in options.files]
+        command = edit_command(ctx, source, PatchDir(path = edit.target, only = only), options.rules, relative)
+    change = None
+    if edit.bump != None and fetched != None:
+        change = VersionChange(bump = edit.bump, fetched = fetched)
+    return plan_updates(
+        ctx,
+        root,
+        edit.patch_dir,
+        edit.target,
+        names,
+        renames,
+        options.rules,
+        options.files,
+        command,
+        change,
+    )
+
+def check_target(ctx: TaskContext, edit: Edit):
+    """Ends the task if the patches cannot be moved to where they should go."""
+    source = edit.patch_dir.path
+    if edit.target == source:
+        return
+    problem = None
+    if (edit.target + "/").startswith(source + "/") or (source + "/").startswith(edit.target + "/"):
+        problem = "one contains the other"
+    elif find_workspace_root(ctx, source) != find_workspace_root(ctx, edit.target):
+        problem = "they are in different workspaces"
+    elif not edit.patch_dir.only and ctx.std.fs.exists(edit.target):
+        problem = "the latter already exists"
+    elif not edit.patch_dir.only and any([not entry.is_file for entry in ctx.std.fs.try_read_dir(source)]):
+        problem = "the former has subdirectories"
+    if problem != None:
+        fail(UserError("Cannot move %s to %s: %s." % (source, edit.target, problem)))
+
+def _file_id(ctx: TaskContext, path: str) -> (int, int) | None:
+    metadata = ctx.std.fs.try_metadata(path)
+    return (metadata.dev, metadata.ino) if metadata != None else None
+
+def _store_patches(ctx: TaskContext, edit: Edit, original: dict[str, str], export_dir: str, names: dict[str, str]):
+    """Replaces the original patches, none of which are removed before all others are in place."""
+    source = edit.patch_dir.path
+    target = edit.target
+
+    # Compared by identity, as file systems may ignore case.
+    replaced = [_file_id(ctx, source + "/" + name) for name in original] if target == source else []
+    for name in names.values():
+        existing = _file_id(ctx, target + "/" + name)
+        if existing != None and existing not in replaced:
+            kept = ctx.std.fs.mkdtemp(prefix = "edit-patches-kept-")
+            for git_name in names:
+                ctx.std.fs.copy(export_dir + "/" + git_name, kept + "/" + git_name)
+            fail(UserError("%s/%s already exists and is not part of the patch set. The exported patches are in %s." % (target, name, kept)))
+
+    current = source if edit.patch_dir.only else target
+    if current != source and ctx.std.fs.exists(source):
+        ctx.std.fs.create_dir_all(dirname(target))
+        ctx.std.fs.rename(source, target)
+    stale = [name for name in original if current != target or name not in names.values()]
+    if names:
+        ctx.std.fs.create_dir_all(target)
+        staging = temporary_dir(ctx, ".edit-patches-", target)
+        for git_name, name in names.items():
+            ctx.std.fs.copy(export_dir + "/" + git_name, staging + "/" + name)
+
+        # The new name of a patch may be its old one in another case. Removing the latter
+        # afterwards would remove both where case is ignored.
+        folded = [name.lower() for name in names.values()] if current == target else []
+        for name in [name for name in stale if name.lower() in folded]:
+            ctx.std.fs.remove_file(current + "/" + name)
+            stale.remove(name)
+        for name in names.values():
+            ctx.std.fs.rename(staging + "/" + name, target + "/" + name)
+            print("Exported " + target + "/" + name)
+        ctx.std.fs.remove_dir_all(staging)
+    for name in stale:
+        ctx.std.fs.remove_file(current + "/" + name)
+
+    # Git would not keep it either, so what follows does not depend on having been here before.
+    if not names and ctx.std.fs.exists(current) and not ctx.std.fs.read_dir(current):
+        ctx.std.fs.remove_dir(current)
+
+def _print_omissions(ctx: TaskContext, working_dir: WorkingDir, base: str):
+    """Points out changes in the worktree which the exported patches lack."""
+    _, both = commits_outside(ctx, working_dir, base)
+    for commit in both:
+        warn(ctx, "changes outside of %s are not part of the patch for %s" % (working_dir.sub_dir, commit))
+    status = capture(ctx, "git", ["status", "--porcelain", "--ignored"], working_dir.dir)
+    ignored = [line.removeprefix("!! ") for line in status.split("\n") if line.startswith("!! ")]
+    if ignored:
+        info(ctx, "Not part of the patches, as Git ignores them: %s%s. Use git add --force to include such files." % (
+            ", ".join(ignored[:5]),
+            " and %d more" % (len(ignored) - 5) if len(ignored) > 5 else "",
+        ))
+
+def export_patches(ctx: TaskContext, edit: Edit, working_dir: WorkingDir, original: dict[str, str], staged: dict[str, str]):
+    """Replaces the patch set with the commits of the worktree, and updates its patch lists."""
+    source = edit.source
+    options = edit.options
+    check_target(ctx, edit)
+    begin(ctx, "export", "Exporting the patches")
+    commits = own_commits(ctx, working_dir)
+    base = new_base(ctx, working_dir, commits)
+    exported_source = _exported_source(ctx, source, working_dir, base)
+    range = base + ".." + working_dir.branch
+    if source.type == SourceType("git"):
+        print("New base commit is " + exported_source.ref)
+        print("")
+    print(range + ":")
+    print(capture(ctx, "git", ["log", range, "--oneline"], working_dir.dir))
+    print("")
+
+    _print_omissions(ctx, working_dir, base)
+
+    export_dir = export_range(ctx, working_dir, base)
+    require_readable(ctx, export_dir, advice = "\nThe patch directory was left unchanged.")
+    exported = read_patches(ctx, export_dir)
+    for old, new in match_renames(staged, exported).items():
+        # How far Git abbreviates the names of blobs depends on how many the repository holds.
+        if original.get(old, "").startswith("From ") and same_patch(original[old], exported[new]):
+            exported[new] = original[old]
+            ctx.std.fs.write(export_dir + "/" + new, original[old])
+    if commits and not exported:
+        fail(UserError("None of the commits result in a patch. The patch directory was left unchanged."))
+    for name, content in exported.items():
+        if "\n+<<<<<<< " in content:
+            warn(ctx, "%s adds conflict markers, which may have been left by accident." % name)
+    names = name_patches(edit.patch_dir.only, edit.bump, staged, exported)
+    renames = {old: names[new] for old, new in match_renames(staged, exported).items()}
+    fetched = None
+    if edit.bump != None and options.update:
+        fetched = Fetched(url = source.location, sha256 = archive_digest(ctx, source.location)) if source.type == SourceType("archive") else Fetched(url = source.location, commit = base)
+    updates, listed = plan_lists(
+        ctx,
+        edit,
+        exported_source,
+        sorted(names.values()),
+        renames,
+        fetched,
+    )
+
+    _store_patches(ctx, edit, original, export_dir, names)
+    for path, content in updates.items():
+        path = _moved_path(edit, path)
+        ctx.std.fs.write(path, content)
+        print("Updated " + path)
+    if original and not names:
+        info(ctx, "No patches are left. Unless more are to be added, remove what only served them: the edit command, the empty list, and any override which does nothing else than pin a version.")
+    renamed = ["%s is now %s." % (old, new) for old, new in renames.items() if edit.bump != None and old != new and not _is_git_name(old)]
+    root = find_workspace_root(ctx, edit.target)
+    if renamed and (root == None or not listed):
+        info(ctx, " ".join(renamed + ["References in the configuration of other tools have to be updated by hand."]))
+    elif names and not listed:
+        info(ctx, "No Bazel patch list refers to these patches. See --rule and --bazel-file if one should.")
+
+    if options.update and root != None:
+        files = with_package(ctx, root, load_files(ctx, root, [], [_moved_path(edit, file) for file in options.files]), edit.target)
+        stale = PatchDir(path = edit.patch_dir.path, only = list(original.keys()))
+        for reference in missing_references(ctx, root, files, stale):
+            warn(ctx, reference)

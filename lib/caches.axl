@@ -1,0 +1,139 @@
+"""Directories which outlive a task: caches and sessions."""
+
+load("@std//hash.axl", "sha1")
+load("@std//time.axl", "time")
+load("./errors.axl", "UsageError", "UserError")
+load("./paths.axl", "basename", "dirname", "temporary_dir")
+load("../settings.axl", "EditPatchesSettings")
+
+SESSION_FILE = "session.json"
+
+_CACHES = ["archive-cache", "check-cache", "git-cache", "verified"]
+_MICROSECONDS_PER_DAY = 24 * 60 * 60 * 1000 * 1000
+
+def cache_root(ctx: TaskContext) -> str:
+    """The directory which holds everything that outlives a task."""
+    configured = ctx.traits[EditPatchesSettings].cache_dir
+    if configured != "":
+        if not configured.startswith("/"):
+            fail(UsageError("EditPatchesSettings.cache_dir must be an absolute path: " + configured))
+        return configured.rstrip("/")
+    home = ctx.std.env.home_dir()
+    if home == None:
+        fail(UserError("Unable to resolve a home directory for the edit-patches cache."))
+    return home.removesuffix("/") + "/.cache/edit-patches"
+
+def cache_key(value: str) -> str:
+    digest = sha1()
+    digest.update(value)
+    return digest.hexdigest()
+
+def cached(ctx: TaskContext, path: str, create: typing.Callable[[str], None]) -> str:
+    """Has `create` make a cache entry at the path it is given, unless there is one.
+
+    The entry only appears once complete, so neither interruptions nor tasks which run
+    at the same time leave it damaged.
+    """
+    if ctx.std.fs.exists(path):
+        return path
+    ctx.std.fs.create_dir_all(dirname(path))
+    staged = temporary_dir(ctx, ".staging-", dirname(path)) + "/" + basename(path)
+    create(staged)
+    error, _ = catch(ctx.std.fs.rename, staged, path, types = [std.io.Error])
+    if error != None and not ctx.std.fs.exists(path):
+        fail(error)
+    return path
+
+def _last_modified(ctx: TaskContext, paths: list[str]) -> int:
+    found = [ctx.std.fs.try_metadata(path) for path in paths]
+    return max([metadata.modified or 0 for metadata in found if metadata != None] + [0])
+
+def _session_git_dir(ctx: TaskContext, session: str) -> str | None:
+    session_file = session + "/" + SESSION_FILE
+    if not ctx.std.fs.exists(session_file):
+        worktree_git = session + "/worktree/.git"
+        return worktree_git if ctx.std.fs.exists(worktree_git) else None
+    error, text = catch(ctx.std.fs.read_to_string, session_file, types = [std.io.Error])
+    if error != None:
+        return None
+    error, data = catch(json.decode, text)
+    if error != None or type(data) != "dict":
+        return None
+    return data.get("working_dir", session) + "/.git"
+
+def _session_files(ctx: TaskContext, session: str) -> list[str]:
+    """Files which change as a session is worked on."""
+    files = [session, session + "/" + SESSION_FILE]
+    git_dir = _session_git_dir(ctx, session)
+    if git_dir == None:
+        return files
+    return files + [git_dir + "/" + name for name in ["index", "HEAD", "logs/HEAD", "COMMIT_EDITMSG"]]
+
+def _session_alternates(ctx: TaskContext, session: str) -> list[str]:
+    """Object directories which a session's Git worktree still depends on."""
+    git_dir = _session_git_dir(ctx, session)
+    if git_dir == None:
+        return []
+    error, text = catch(ctx.std.fs.read_to_string, git_dir + "/objects/info/alternates", types = [std.io.Error])
+    if error != None:
+        return []
+    paths = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line != "" and not line.startswith("#"):
+            paths.append(ctx.std.fs.try_canonicalize(line) or line)
+    return paths
+
+def clean(ctx: TaskContext) -> int:
+    """Implements `edit-patches clean`."""
+    root = cache_root(ctx)
+    oldest = time.now_ms() * 1000 - ctx.args.max_age_days * _MICROSECONDS_PER_DAY
+    verb = "Would remove" if ctx.args.dry_run else "Removed"
+    removed = {}
+    lines = []
+
+    # Caches referenced via alternates by sessions we keep must not be removed.
+    kept_alternates = {}
+    session_lines = []
+    for entry in ctx.std.fs.try_read_dir(root + "/sessions"):
+        path = root + "/sessions/" + entry.path
+        stale = _last_modified(ctx, _session_files(ctx, path)) <= oldest
+        if not stale or not ctx.args.sessions:
+            for alt in _session_alternates(ctx, path):
+                kept_alternates[alt] = True
+            if stale:
+                session_lines.append("Kept session %s, which may hold changes. Pass --sessions to discard it." % path)
+            continue
+        session_lines.append("%s session %s" % (verb, path))
+        removed["sessions"] = removed.get("sessions", 0) + 1
+        if ctx.args.dry_run:
+            continue
+        if entry.is_dir:
+            ctx.std.fs.remove_dir_all(path)
+        else:
+            ctx.std.fs.remove_file(path)
+
+    for directory in _CACHES:
+        for entry in ctx.std.fs.try_read_dir(root + "/" + directory):
+            path = root + "/" + directory + "/" + entry.path
+            files = [path] + ([path + "/FETCH_HEAD"] if entry.is_dir else [])
+            if _last_modified(ctx, files) > oldest:
+                continue
+            if directory == "git-cache":
+                objects = ctx.std.fs.try_canonicalize(path + "/objects") or (path + "/objects")
+                if objects in kept_alternates:
+                    continue
+            removed[directory] = removed.get(directory, 0) + 1
+            if ctx.args.dry_run:
+                continue
+            if entry.is_dir:
+                ctx.std.fs.remove_dir_all(path)
+            else:
+                ctx.std.fs.remove_file(path)
+
+    lines += session_lines
+    lines += ["%s %d from %s/%s" % (verb, count, root, directory) for directory, count in removed.items()]
+    if not lines:
+        lines.append("Nothing in %s is older than %d days" % (root, ctx.args.max_age_days))
+    ctx.std.io.stdout.write("\n".join(lines) + "\n")
+    return 0

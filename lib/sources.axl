@@ -1,0 +1,83 @@
+"""What a patch set applies to: a commit of a Git repository, or an archive."""
+
+load("./errors.axl", "UsageError")
+load("./versions.axl", "VersionBump", "replace_version")
+
+SourceType = enum("git", "archive")
+
+Source = record(
+    type = SourceType,
+    location = str,
+    ref = str,
+    sub_dir = str,
+)
+
+def is_commit_id(ref: str) -> bool:
+    return len(ref) in [40, 64] and all([c in "0123456789abcdef" for c in ref.lower().elems()])
+
+def normalize_ref(ref: str) -> str:
+    """Has commits compare equal however they are written."""
+    return ref.lower() if is_commit_id(ref) else ref
+
+def normalize_sub_dir(path: str) -> str:
+    parts = [part for part in path.split("/") if part not in ["", "."]]
+    if path.startswith("/") or ".." in parts:
+        fail(UsageError("--sub-dir must be a path within the source: " + path))
+    return "/".join(parts)
+
+def validate_source(source: Source):
+    for value in [source.location, source.ref, source.sub_dir]:
+        if value.startswith("-") or "\n" in value:
+            fail(UsageError("Invalid value: " + value))
+
+def without_credentials(url: str) -> str:
+    """Removes the user name and password from an HTTP URL."""
+    scheme, separator, rest = url.partition("://")
+    if scheme not in ["http", "https"]:
+        return url
+    authority, slash, path = rest.partition("/")
+    return scheme + separator + authority.rpartition("@")[2] + slash + path
+
+def describe_source(source: Source) -> str:
+    location = without_credentials(source.location)
+    return "%s of %s" % (source.ref, location) if source.type == SourceType("git") else location
+
+def _repository_location(url: str) -> (str, str):
+    """The host and path of a Git repository, whichever protocol and user it is accessed with."""
+    scheme, separator, rest = url.partition("://")
+    if separator != "":
+        host, slash, path = rest.partition("/")
+        if scheme == "file":
+            host, path = "", slash + path
+    else:
+        host, separator, path = url.partition(":")
+        if separator == "" or "/" in host:
+            host, path = "", url
+    if host != "":
+        path = path.lstrip("/")
+    return host.rpartition("@")[2].lower(), path.rstrip("/").removesuffix(".git")
+
+def same_repository(a: str, b: str) -> bool:
+    """Whether URLs evidently are for the same repository. Mirrors cannot be told by their URL."""
+    return _repository_location(a) == _repository_location(b)
+
+def at_location(source: Source, location: str) -> Source:
+    return Source(type = source.type, location = location, ref = source.ref, sub_dir = source.sub_dir)
+
+def at_ref(source: Source, ref: str) -> Source:
+    return Source(type = source.type, location = source.location, ref = ref, sub_dir = source.sub_dir)
+
+def at_version(source: Source, bump: VersionBump) -> Source:
+    return Source(
+        type = source.type,
+        location = replace_version(source.location, bump) if source.type == SourceType("archive") else source.location,
+        ref = source.ref if is_commit_id(source.ref) else replace_version(source.ref, bump),
+        sub_dir = replace_version(source.sub_dir, bump),
+    )
+
+def infer_old_version(source: Source, candidates: list[str], new: str) -> str | None:
+    """The first of several possible versions which the source is for."""
+    for version in candidates:
+        if version not in ["", new] and at_version(source, VersionBump(old = version, new = new)) != source:
+            return version
+    return None

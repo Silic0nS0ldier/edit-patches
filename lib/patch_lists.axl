@@ -1,0 +1,109 @@
+"""Finds the Starlark lists which reference a patch directory, and what they are for."""
+
+load("./bazel_files.axl", "BazelFile", "PatchList")
+load("./instructions.axl", "instructions_patch_dir")
+load("./labels.axl", "Origin", "resolve_label")
+load("./patches.axl", "PatchDir")
+load("./paths.axl", "basename", "dirname")
+load("./sources.axl", "normalize_ref")
+load("./starlark.axl", "call_names", "literals")
+
+def patch_name(ctx: TaskContext, root: str, origin: Origin, patch_dir: PatchDir, label: str) -> str | None:
+    """The name of the patch a label refers to, if it is part of the patch set."""
+    if not label.endswith(".patch"):
+        return None
+    resolved = resolve_label(ctx, root, origin, label)
+    if resolved == None:
+        return None
+    directory = dirname(resolved)
+    name = basename(resolved)
+
+    # The directory is gone once its patches have been moved.
+    if (ctx.std.fs.try_canonicalize(directory) or directory) != patch_dir.path:
+        return None
+    return name if not patch_dir.only or name in patch_dir.only else None
+
+def managed_positions(ctx: TaskContext, root: str, patch_list: PatchList, patch_dir: PatchDir) -> list[int]:
+    return [
+        index
+        for index, element in enumerate(patch_list.body.elements)
+        if patch_name(ctx, root, patch_list.origin, patch_dir, element.value) != None
+    ]
+
+def managed_names(ctx: TaskContext, root: str, patch_list: PatchList, patch_dir: PatchDir) -> list[str]:
+    elements = patch_list.body.elements
+    return [
+        patch_name(ctx, root, patch_list.origin, patch_dir, elements[index].value)
+        for index in managed_positions(ctx, root, patch_list, patch_dir)
+    ]
+
+def lists_for(ctx: TaskContext, root: str, files: list[BazelFile], patch_dir: PatchDir, rules: list[str]) -> list[PatchList]:
+    """The patch lists which hold, or are documented to hold, the patches in `patch_dir`."""
+    found = []
+    for file in files:
+        for patch_list in file.lists:
+            managed = len(managed_names(ctx, root, patch_list, patch_dir)) != 0
+            if rules:
+                selected = (managed or patch_list.attribute == "patches") and \
+                           any([name in rules for name in call_names(patch_list.call)])
+            else:
+                selected = managed or (
+                    patch_list.instructions != None and
+                    instructions_patch_dir(ctx, root, patch_list.instructions) == patch_dir.path and
+                    sorted(patch_list.instructions.options.get("patch", [])) == sorted(patch_dir.only)
+                )
+            if selected:
+                found.append(patch_list)
+    return found
+
+def documented_lists(ctx: TaskContext, root: str, files: list[BazelFile], patch_dir: PatchDir) -> list[PatchList]:
+    """The patch lists with an edit command for `patch_dir`, or part of it if that names no patches."""
+    return [
+        patch_list
+        for file in files
+        for patch_list in file.lists
+        if patch_list.instructions != None and
+           instructions_patch_dir(ctx, root, patch_list.instructions) == patch_dir.path and
+           (not patch_dir.only or sorted(patch_dir.only) == sorted(patch_list.instructions.options.get("patch", [])))
+    ]
+
+def missing_references(ctx: TaskContext, root: str, files: list[BazelFile], patch_dir: PatchDir) -> list[str]:
+    """References to patches in `patch_dir` which do not exist."""
+    missing = []
+    for file in files:
+        for token in file.tokens:
+            if token.kind != "string" or any([c in token.text for c in ["*", "%", "{"]]):
+                continue
+            name = patch_name(ctx, root, file.origin, patch_dir, token.text)
+            if name != None and not ctx.std.fs.exists(patch_dir.path + "/" + name):
+                missing.append("%s:%d references missing patch %s" % (
+                    file.path.removeprefix(root + "/"),
+                    token.line,
+                    token.text,
+                ))
+    return missing
+
+def list_version(files: list[BazelFile], patch_list: PatchList) -> str:
+    """The version of the module whose patches a list holds, if known."""
+    names = call_names(patch_list.call)
+    versions = literals(patch_list.call, "version")
+    for file in files:
+        for call in file.calls.values():
+            if file.tokens[call.callee].text == "bazel_dep" and any([name in names for name in call_names(call)]):
+                versions += literals(call, "version")
+    return versions[0] if versions else ""
+
+def list_sources(patch_list: PatchList, kind: str) -> list[str]:
+    """What the call holding the list fetches, as far as it is written literally."""
+    names = ["url", "urls"] if kind == "archive" else ["commit", "tag"]
+    values = [value for name in names for value in literals(patch_list.call, name)]
+    return values if kind == "archive" else [normalize_ref(value) for value in values]
+
+def list_remote(patch_list: PatchList) -> str:
+    """The Git repository which the call holding the list fetches from, if written literally."""
+    return (literals(patch_list.call, "remote") or [""])[0]
+
+def list_checksums(patch_list: PatchList) -> list[str]:
+    """The checksums of what the call holding the list fetches, as `integrity` or `sha256:HEX`."""
+    return [value for value in literals(patch_list.call, "integrity") if value != ""] + \
+           ["sha256:" + value.lower() for value in literals(patch_list.call, "sha256") if value != ""]

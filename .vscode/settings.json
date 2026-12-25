@@ -1,0 +1,6 @@
+{
+    "files.associations": {
+        "*.axl": "starlark",
+        "*.aspect": "starlark"
+    }
+}

@@ -1,0 +1,99 @@
+name: "Release"
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, such as 1.2.3 or 1.2.3-rc.1"
+        type: string
+        required: true
+      draft:
+        description: "Only create a draft, to be published by hand"
+        type: boolean
+        required: false
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: Check the branch and version
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Releases are made from the default branch, not $GITHUB_REF"
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Not a semantic version (without a leading v): $VERSION"
+            exit 1
+          fi
+          # Matches by prefix, and is an empty list rather than an error if there is none.
+          tags="$(gh api "repos/$GH_REPO/git/matching-refs/tags/v$VERSION" --jq '.[].ref')"
+          if grep -qxF "refs/tags/v$VERSION" <<<"$tags"; then
+            echo "::error::v$VERSION was already released"
+            exit 1
+          fi
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+
+  test:
+    needs: validate
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: test
+    runs-on: ubuntu-26.04
+    permissions:
+      # Creates the tag and release.
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The notes are made from the history since the previous release.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create the release
+        run: |
+          options=(--target "$GITHUB_SHA" --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md")
+          if [[ "$DRAFT" == true ]]; then
+            options+=(--draft)
+          fi
+
+          # Changes since a prerelease are of no use to those who come from the last stable release.
+          previous=(git describe --tags --abbrev=0 --match 'v[0-9]*')
+          if [[ "$VERSION" == *-* ]]; then
+            options+=(--prerelease)
+          else
+            previous+=(--exclude '*-*')
+          fi
+
+          if tag="$("${previous[@]}" 2>/dev/null)"; then
+            git log --no-merges --reverse --format='- %s (%h)' "$tag..HEAD"
+            printf '\n**Full changelog**: %s/%s/compare/%s...v%s\n' "$GITHUB_SERVER_URL" "$GH_REPO" "$tag" "$VERSION"
+          else
+            echo "Initial release."
+          fi >"$RUNNER_TEMP/notes.md"
+
+          gh release create "v$VERSION" "${options[@]}"
+        env:
+          DRAFT: ${{ inputs.draft }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}

@@ -1,0 +1,55 @@
+"""Moves a patch set to another version."""
+
+load("./bazel_files.axl", "load_files")
+load("./edit.axl", "perform_edit")
+load("./export.axl", "ListOptions", "upgrade_edit")
+load("./instructions.axl", "instructions_files", "instructions_source", "patch_dir_argument", "upgrade_command")
+load("./labels.axl", "find_workspace_root")
+load("./patch_lists.axl", "documented_lists", "list_version")
+load("./patches.axl", "PatchDir")
+load("./paths.axl", "basename", "existing_path", "new_directory")
+load("./sources.axl", "infer_old_version")
+load("./versions.axl", "VersionBump", "base_version", "named_version")
+
+def upgrade_patches(ctx: TaskContext) -> int:
+    """Implements `edit-patches upgrade`."""
+    path = new_directory(ctx, ctx.args.patch_dir)
+    root = find_workspace_root(ctx, path)
+    if root == None:
+        ctx.std.process.exit(1, "Not inside a Bazel workspace. Use edit-patches git or edit-patches archive with --upgrade-to instead.")
+    extra = [existing_path(ctx, file) for file in ctx.args.bazel_file]
+    files = load_files(ctx, root, ["bazel_dep("], extra)
+    documented = {}
+    for patch_list in documented_lists(ctx, root, files, PatchDir(path = path, only = ctx.args.patch)):
+        documented.setdefault(json.encode([patch_list.instructions.kind, patch_list.instructions.options]), patch_list)
+    if len(documented) != 1:
+        ctx.std.process.exit(1, "Expected edit instructions for %s above its patch list, found %s. %s" % (
+            path,
+            ", ".join([patch_list.location for patch_list in documented.values()]) or "none",
+            "Use edit-patches git or edit-patches archive with --upgrade-to instead, or --patch to select a patch set.",
+        ))
+
+    patch_list = list(documented.values())[0]
+    instructions = patch_list.instructions
+    source = instructions_source(instructions)
+    extra += [file for file in instructions_files(ctx, root, instructions) if file not in extra]
+    new = ctx.args.version
+    candidates = [base_version(list_version(files, patch_list)), named_version(basename(path))]
+    old = infer_old_version(source, [ctx.args.old_version] if ctx.args.old_version != "" else candidates, new)
+    if old == None:
+        ctx.std.process.exit(1, "Unable to tell which version %s is for from its edit instructions, or it already is for %s. %s" % (
+            path,
+            new,
+            "Pass --old-version, or use edit-patches git or edit-patches archive with --move-to instead.",
+        ))
+    bump = VersionBump(old = old, new = new)
+    print("Upgrading %s from %s to %s" % (patch_dir_argument(ctx, path), old, new))
+    patch_dir = PatchDir(path = path, only = instructions.options.get("patch", []))
+    command = upgrade_command(ctx, patch_dir, new, [file.removeprefix(root + "/") for file in extra], ctx.args.old_version)
+    options = ListOptions(
+        update = True,
+        instructions = True,
+        rules = instructions.options.get("rule", []),
+        files = extra,
+    )
+    return perform_edit(ctx, upgrade_edit(ctx, source, patch_dir, bump, options), ctx.args.mode, source, command)

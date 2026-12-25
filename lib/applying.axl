@@ -1,0 +1,140 @@
+"""Applies patches to a worktree, merging where the source changed what they are for."""
+
+load("./editing.axl", "operation_in_progress")
+load("./errors.axl", "CommandError", "UserError")
+load("./export.axl", "export_range")
+load("./messages.axl", "begin", "info", "warn")
+load("./partial_clones.axl", "fetch_preimages")
+load("./patches.axl", "PatchSet", "changed_lines", "match_renames", "patch_files", "read_patches")
+load("./paths.axl", "temporary_dir")
+load("./process.axl", "capture", "command_output", "run")
+load("./remotes.axl", "with_retries")
+load("./sources.axl", "Source", "SourceType", "describe_source", "same_repository")
+load("./working_dir.axl", "WorkingDir", "find_commit", "is_partial", "prepare")
+
+# The previous source with the patches applied, whose files are needed for as long as
+# there are patches left to merge.
+_PREVIOUS_REF = "refs/edit-patches/previous"
+
+def _with_committer(ctx: TaskContext, working_dir: WorkingDir, command):
+    """Has a command work without a Git identity, as in CI. The committer is not part of exported patches."""
+    if command_output(ctx, "git", ["var", "GIT_COMMITTER_IDENT"], working_dir.dir).code != 0:
+        command.env("GIT_COMMITTER_NAME", "edit-patches")
+        command.env("GIT_COMMITTER_EMAIL", "edit-patches@localhost")
+    return command
+
+def am_command(ctx: TaskContext, working_dir: WorkingDir, files: list[str], merge: bool = False):
+    """The command which applies the patches, yet to be spawned."""
+    argv = ["-c", "apply.whitespace=warn", "-c", "core.hooksPath=/dev/null", "am", "--no-gpg-sign", "--keep-cr", "--no-scissors"]
+    argv.append("--3way" if merge else "--no-3way")
+    if working_dir.sub_dir != "":
+        argv.append("--directory=" + working_dir.sub_dir)
+    return _with_committer(ctx, working_dir, ctx.std.process.command("git").args(argv + files).current_dir(working_dir.dir))
+
+def _abort_am(ctx: TaskContext, working_dir: WorkingDir):
+    command = ctx.std.process.command("git").args(["am", "--abort"]).current_dir(working_dir.dir)
+    result = _with_committer(ctx, working_dir, command).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not result.status.success:
+        fail(CommandError("git am --abort failed: " + result.stderr.strip()))
+
+def _fetch_previous(ctx: TaskContext, working_dir: WorkingDir, source: Source, previous: Source) -> (str, str):
+    """Has the worktree's repository hold the previous source. Returns its commit and subdirectory."""
+    git = SourceType("git")
+    if source.type == git and previous.type == git and same_repository(source.location, previous.location):
+        commit = find_commit(ctx, working_dir.dir, previous.ref)
+        if commit == None:
+            fail(UserError("%s is not a tag, branch or commit" % previous.ref))
+        return commit, previous.sub_dir
+    prepared = prepare(ctx, previous, temporary_dir(ctx, "edit-patches-previous-"))
+
+    # Without its history, of which a partial clone lacks the files.
+    command = ctx.std.process.command("git").args(["commit-tree", "-m", "previous", "HEAD^{tree}"]).current_dir(prepared.dir)
+    for role in ["AUTHOR", "COMMITTER"]:
+        command.env("GIT_%s_NAME" % role, "edit-patches")
+        command.env("GIT_%s_EMAIL" % role, "edit-patches@localhost")
+    result = command.stdout("piped").spawn().wait_with_output()
+    if not result.status.success:
+        fail(CommandError("git commit-tree failed"))
+    commit = result.stdout.strip()
+    run(ctx, "git", ["fetch", "--quiet", "--no-tags", prepared.dir, commit], working_dir.dir)
+    return commit, prepared.sub_dir
+
+def _apply_to_previous(ctx: TaskContext, working_dir: WorkingDir, source: Source, previous: Source, files: list[str]) -> str:
+    """Exports the patches again from the source they are for, to a new directory.
+
+    Merging takes the files which patches were made from. This has the worktree's
+    repository hold those, including the ones which only exist between two patches, and
+    has the patches refer to them.
+    """
+    commit, sub_dir = _fetch_previous(ctx, working_dir, source, previous)
+    directory = temporary_dir(ctx, "edit-patches-previous-") + "/worktree"
+    checkout = lambda: run(ctx, "git", ["worktree", "add", "--quiet", "--detach", directory, commit], working_dir.dir)
+    repository = ["-C", working_dir.dir]
+    if is_partial(ctx, repository):
+        with_retries(ctx, "origin", checkout, repository = repository)
+    else:
+        checkout()
+    applied = WorkingDir(dir = directory, root = directory, base_commit = commit, branch = "HEAD", sub_dir = sub_dir)
+    result = am_command(ctx, applied, files).stdout("piped").stderr("piped").spawn().wait_with_output()
+    exported = None
+    if result.status.success:
+        run(ctx, "git", ["update-ref", _PREVIOUS_REF, "HEAD"], directory)
+        exported = export_range(ctx, applied, commit)
+    run(ctx, "git", ["worktree", "remove", "--force", directory], working_dir.dir)
+    if exported == None:
+        fail(UserError("the patches do not apply to it either"))
+    return exported
+
+def _report_upstreamed(ctx: TaskContext, working_dir: WorkingDir, before: dict[str, str]):
+    """Points out patches of which merging left less, as the source has the same changes."""
+    after = read_patches(ctx, export_range(ctx, working_dir, working_dir.base_commit))
+    renames = match_renames(before, after)
+    for name, content in before.items():
+        if name not in renames:
+            warn(ctx, "%s was dropped, as the source already has its changes." % name)
+        elif len(changed_lines(after[renames[name]])) < len(changed_lines(content)):
+            warn(ctx, "The source already has some of the changes of %s, which were dropped. Its description may be outdated." % name)
+
+def apply_patches(ctx: TaskContext, working_dir: WorkingDir, patch_set: PatchSet, source: Source, previous: Source | None) -> bool:
+    """Applies the patches, or leaves `git am` to be continued where one conflicts.
+
+    Patches which do not apply as they are get merged. `previous` is the source they
+    are for, if that is known to be another one.
+    """
+    files = patch_set.staged_files
+    if len(files) == 0:
+        return True
+    result = am_command(ctx, working_dir, files).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if result.status.success:
+        print((result.stdout + result.stderr).strip())
+        return True
+
+    mergeable = None
+    if previous != None and previous != source:
+        begin(ctx, "merge", "Merging the patches with the changes since " + describe_source(previous))
+        error, directory = catch(_apply_to_previous, ctx, working_dir, source, previous, files, types = [UserError, std.io.Error])
+        if error == None:
+            mergeable = patch_files(ctx, directory)
+        else:
+            info(ctx, "Unable to merge the patches from %s: %s" % (describe_source(previous), error.message))
+    if mergeable == None and source.type == SourceType("git") and all(["\nindex " in content for content in patch_set.staged.values()]):
+        # The files which the patches were made from tend to be in the history of the source.
+        fetch_preimages(ctx, working_dir, patch_set.staged)
+        mergeable = files
+    if mergeable == None or not operation_in_progress(ctx, working_dir):
+        print((result.stdout + result.stderr).strip())
+        return False
+
+    _abort_am(ctx, working_dir)
+    result = am_command(ctx, working_dir, mergeable, merge = True).stdout("piped").stderr("piped").spawn().wait_with_output()
+    print((result.stdout + result.stderr).strip())
+    if not result.status.success:
+        return False
+    contents = [ctx.std.fs.read_to_string(path) for path in mergeable]
+    _report_upstreamed(ctx, working_dir, dict(zip(sorted(patch_set.staged.keys()), contents)))
+    return True
+
+def conflicting_files(ctx: TaskContext, working_dir: WorkingDir) -> list[str]:
+    """The files which `git am` left unmerged, relative to the repository."""
+    output = capture(ctx, "git", ["diff", "--name-only", "--diff-filter=U"], working_dir.dir)
+    return [line for line in output.split("\n") if line != ""]

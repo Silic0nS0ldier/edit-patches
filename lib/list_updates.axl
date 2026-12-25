@@ -1,0 +1,344 @@
+"""Updates the Starlark lists which reference a patch directory.
+
+Edits are textual and limited to the affected list and its instruction comment, so
+the surrounding formatting is left alone and `.bzl` files work as well as
+`MODULE.bazel` and `BUILD` files.
+"""
+
+load("./archives.axl", "ALGORITHMS", "archive_digest", "integrity")
+load("./bazel_files.axl", "BazelFile", "PatchList", "load_files", "parse_file", "with_package")
+load("./errors.axl", "UserError")
+load("./instructions.axl", "command_start", "instruction_lines", "program_name")
+load("./labels.axl", "BUILD_FILES", "find_package_dir", "has_file", "resolve_label")
+load("./messages.axl", "info", "warn")
+load("./patch_lists.axl", "lists_for", "managed_names", "managed_positions", "patch_name")
+load("./patches.axl", "PatchDir")
+load("./paths.axl", "basename")
+load("./sources.axl", "same_repository")
+load("./starlark.axl", "Call", "Element", "ListBody", "call_names", "find_line_start", "line_indent", "literals")
+load("./versions.axl", "VersionBump", "base_version", "replace_version")
+
+# What was fetched to apply the patches to.
+Fetched = record(
+    url = str,
+    # Of an archive.
+    sha256 = field(str | None, default = None),
+    # Of a Git repository.
+    commit = field(str | None, default = None),
+)
+
+VersionChange = record(
+    bump = VersionBump,
+    fetched = Fetched,
+)
+
+def _render_list(body: ListBody, elements: list[Element], indent: str, element_indent: str, inline: bool) -> str:
+    if not elements and not body.heading and not body.footer:
+        return "[]"
+    has_comments = body.heading or body.footer or any([e.above or e.trailing for e in elements])
+    if inline and len(elements) == 1 and not has_comments:
+        return "[" + elements[0].raw + "]"
+    lines = ["  ".join(["["] + body.heading)]
+    for element in elements:
+        lines += [element_indent + comment for comment in element.above]
+        lines.append(element_indent + "  ".join([element.raw + ","] + element.trailing))
+    lines += [element_indent + comment for comment in body.footer]
+    return "\n".join(lines + [indent + "]"])
+
+def _element_indent(chars: list, patch_list: PatchList, indent: str) -> str:
+    """The indentation of the elements, following that already in use where it can be kept."""
+    elements = patch_list.body.elements
+    if patch_list.starts_line and elements:
+        used = "".join(chars[find_line_start(chars, elements[0].start):elements[0].start])
+        if used.strip() == "" and len(used) > len(indent):
+            return used
+    return indent + "    "
+
+def _new_label(ctx: TaskContext, root: str, patch_dir: PatchDir, target: str, name: str) -> str:
+    package_dir = find_package_dir(ctx, root, target)
+    if not patch_dir.only and has_file(ctx, patch_dir.path, BUILD_FILES):
+        package_dir = target
+    package = package_dir.removeprefix(root).removeprefix("/")
+    return "//%s:%s" % (package, (target + "/" + name).removeprefix(package_dir + "/"))
+
+def _new_elements(ctx: TaskContext, root: str, patch_list: PatchList, patch_dir: PatchDir, target: str, names: list[str], renames: dict[str, str]) -> list[Element]:
+    """The list's elements with those from `patch_dir` replaced by `names` in `target`."""
+    elements = patch_list.body.elements
+    positions = managed_positions(ctx, root, patch_list, patch_dir)
+    managed = {
+        patch_name(ctx, root, patch_list.origin, patch_dir, elements[index].value): elements[index]
+        for index in positions
+    }
+
+    # Follow the label style already in use.
+    before, after = "\"", "\""
+    if positions:
+        template = elements[positions[0]]
+        if target == patch_dir.path:
+            before, _, after = template.raw.rpartition(basename(resolve_label(ctx, root, patch_list.origin, template.value)))
+        else:
+            before, _, after = template.raw.rpartition(template.value)
+    if not positions or target != patch_dir.path:
+        before += _new_label(ctx, root, patch_dir, target, "")
+
+    described = {renames[name]: element for name, element in managed.items() if name in renames}
+    for name, element in managed.items():
+        if name not in renames and (element.above or element.trailing):
+            warn(ctx, "%s: dropped comment of removed patch %s: %s" % (
+                patch_list.location,
+                name,
+                " ".join(element.above + element.trailing),
+            ))
+    replacements = [
+        Element(
+            raw = before + name + after,
+            above = described[name].above if name in described else [],
+            trailing = described[name].trailing if name in described else [],
+        )
+        for name in names
+    ]
+    first = positions[0] if positions else len(elements)
+    return elements[:first] + replacements + elements[first + len(positions):]
+
+def _strip_argument(callee: str) -> str:
+    """Exported patches use a/ and b/ prefixes, which rules do not strip by default."""
+    return "patch_strip = 1" if callee.endswith("_override") else "patch_args = [\"-p1\"]"
+
+def _list_edits(ctx: TaskContext, root: str, file: BazelFile, patch_list: PatchList, patch_dir: PatchDir, target: str, names: list[str], renames: dict[str, str], command: str | None, program: str) -> list[(int, int, str)]:
+    chars = file.chars
+    indent = line_indent(chars, patch_list.start)
+    if not patch_list.starts_line:
+        indent += "    "
+    edits = []
+
+    if managed_names(ctx, root, patch_list, patch_dir) != names or target != patch_dir.path:
+        elements = _new_elements(ctx, root, patch_list, patch_dir, target, names, renames)
+        inline = "\n" not in chars[patch_list.open.start:patch_list.close.end]
+        rendered = _render_list(patch_list.body, elements, indent, _element_indent(chars, patch_list, indent), inline)
+        call = patch_list.call
+        if names and not patch_list.body.elements and call != None and \
+           "patch_args" not in call.arguments and "patch_strip" not in call.arguments:
+            rendered += ",\n" + indent + _strip_argument(patch_list.callee)
+        edits.append((patch_list.open.start, patch_list.close.end, rendered))
+
+    if command != None and patch_list.command != None:
+        comment = patch_list.command
+
+        # Whatever precedes the task name is kept, as the CLI may be installed under another name.
+        text = comment.text[:command_start(comment.text)] + command
+        if text != comment.text:
+            edits.append((comment.start, comment.end, text))
+    elif command != None:
+        lines = "".join([line + "\n" + indent for line in instruction_lines(program + " " + command)])
+        if patch_list.starts_line:
+            edits.append((patch_list.start, patch_list.start, lines))
+        else:
+            start = len("".join(chars[:patch_list.start]).rstrip(" \t"))
+            edits.append((start, patch_list.start, "\n" + indent + lines))
+    return edits
+
+def _new_list_edits(ctx: TaskContext, root: str, file: BazelFile, call: Call, patch_dir: PatchDir, target: str, names: list[str], command: str | None, program: str) -> list[(int, int, str)]:
+    """Adds a `patches` argument to a call without one."""
+    chars = file.chars
+    callee = file.tokens[call.callee]
+    close = file.tokens[call.close]
+    last = file.tokens[call.close - 1]
+    outer = line_indent(chars, callee.start)
+    indent = outer + "    "
+    lines = instruction_lines(program + " " + command) if command != None else []
+    body = ListBody(elements = [], literal = True, heading = [], footer = [])
+    elements = [
+        Element(raw = "\"" + _new_label(ctx, root, patch_dir, target, name) + "\"", above = [], trailing = [])
+        for name in names
+    ]
+    lines.append("patches = " + _render_list(body, elements, indent, indent + "    ", True) + ",")
+    if "patch_args" not in call.arguments and "patch_strip" not in call.arguments:
+        lines.append(_strip_argument(callee.text) + ",")
+    text = "".join([indent + line + "\n" for line in lines])
+    comma = "" if last.text == "," else ","
+    line_start = find_line_start(chars, close.start)
+    if "".join(chars[line_start:close.start]).strip() == "":
+        return [(last.end, last.end, comma), (line_start, line_start, text)]
+    return [(last.end, close.start, comma + "\n" + text + outer)]
+
+def _apply_edits(chars: list, edits: list[(int, int, str)]) -> str:
+    windows = "\r\n" in "".join(chars)
+    parts = []
+    position = 0
+    for start, end, text in sorted(edits, key = lambda edit: edit[0]):
+        if windows:
+            text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+        parts += ["".join(chars[position:start]), text]
+        position = end
+    return "".join(parts + ["".join(chars[position:])])
+
+def _require_intact(ctx: TaskContext, root: str, file: BazelFile, content: str, patch_dir: PatchDir, names: list[str], holding: int, added: int):
+    """Parses what is about to be written, to be sure that only the intended lists changed."""
+    lists = parse_file(root, file.path, content, file.origin.own_names).lists
+    updated = [patch_list for patch_list in lists if managed_names(ctx, root, patch_list, patch_dir) == names]
+    if len(lists) != len(file.lists) + added or names and len(updated) < holding + added:
+        fail("Updating the patch lists in %s would damage it, so nothing was changed. Please report this, and pass --update-patch-lists=false in the meantime." % file.path)
+
+def _calls_without_patches(files: list[BazelFile], rule: str) -> list[(BazelFile, Call)]:
+    return [
+        (file, call)
+        for file in files
+        if basename(file.path) not in BUILD_FILES
+        for call in file.calls.values()
+        if rule in call_names(call) and "patches" not in call.arguments and
+           file.tokens[call.callee].text not in ["bazel_dep", "module"]
+    ]
+
+def _version_edits(ctx: TaskContext, file: BazelFile, selected: list[PatchList], change: VersionChange) -> list[(int, int, str)]:
+    """Moves the rules holding the selected lists, and dependencies on the same modules."""
+    chars = file.chars
+    bump = change.bump
+    fetched = change.fetched
+    modules = [name for patch_list in selected for name in call_names(patch_list.call)]
+    owners = [
+        patch_list.call.open
+        for patch_list in selected
+        if patch_list.path == file.path and patch_list.call != None
+    ]
+    edits = []
+    for call in file.calls.values():
+        is_dependency = file.tokens[call.callee].text == "bazel_dep" and \
+                        any([name in modules for name in call_names(call)])
+        if call.open not in owners and not is_dependency:
+            continue
+        urls = []
+        moved = False
+        for name in ["version", "tag", "url", "urls", "strip_prefix"]:
+            for token in call.arguments.get(name, []):
+                if token.kind != "string":
+                    continue
+                text = replace_version(token.text, bump)
+                if name == "version" and base_version(token.text) == bump.old:
+                    text = bump.new
+                if text != token.text:
+                    raw = "".join(chars[token.start:token.end])
+                    edits.append((token.start, token.end, raw.replace(token.text, text)))
+                if name in ["url", "urls"]:
+                    urls.append(text)
+                    moved = moved or text != token.text
+        remotes = literals(call, "remote")
+        for token in call.arguments.get("commit", []):
+            if fetched.commit == None or token.text == fetched.commit:
+                continue
+            if token.kind == "string" and any([same_repository(fetched.url, remote) for remote in remotes]):
+                edits.append((token.start, token.end, "\"" + fetched.commit + "\""))
+            else:
+                info(ctx, "%s:%d has to be updated by hand." % (file.path, token.line))
+
+        # Something else may have bumped the URL already, without updating the checksum.
+        if not moved and fetched.url not in urls:
+            continue
+
+        # Checksums can only be known for what was downloaded to apply the patches to.
+        for name in ["sha256", "integrity"]:
+            for token in call.arguments.get(name, []):
+                if fetched.sha256 == None or fetched.url not in urls or token.kind != "string":
+                    info(ctx, "%s:%d has to be updated by hand." % (file.path, token.line))
+                    continue
+                checksum = fetched.sha256
+                if name == "integrity":
+                    algorithm = token.text.partition("-")[0]
+                    if algorithm not in ALGORITHMS:
+                        algorithm = "sha256"
+                    checksum = integrity(algorithm, archive_digest(ctx, fetched.url, algorithm))
+                if token.text != checksum:
+                    edits.append((token.start, token.end, "\"" + checksum + "\""))
+    return edits
+
+def plan_updates(
+        ctx: TaskContext,
+        root: str,
+        patch_dir: PatchDir,
+        target: str,
+        names: list[str],
+        renames: dict[str, str],
+        rules: list[str],
+        extra: list[str],
+        command: str | None,
+        change: VersionChange | None) -> (dict[str, str], bool):
+    """Computes the content of every file to change once a patch set is replaced.
+
+    The patches become `names` in `target`, with `renames` mapping those which had
+    another name before. Also returns whether any list holds the patches. Nothing is
+    written, so problems surface before the patch directory is touched.
+    """
+    terms = rules + (["bazel_dep("] if change != None else [])
+    files = with_package(ctx, root, load_files(ctx, root, terms, extra), patch_dir.path)
+    selected = lists_for(ctx, root, files, patch_dir, rules)
+    program = program_name(ctx)
+
+    if not rules:
+        variants = {}
+        for patch_list in selected:
+            managed = sorted(managed_names(ctx, root, patch_list, patch_dir))
+            if managed:
+                variants.setdefault(json.encode(managed), patch_list.location)
+        if len(variants) > 1:
+            fail(UserError("%s reference different patches from %s. Use --patch to select the patches to edit, or --rule to select which lists to update." % (
+                " and ".join(variants.values()),
+                patch_dir.path,
+            )))
+    for patch_list in selected:
+        if not patch_list.body.literal:
+            fail(UserError("%s is not a list of string literals; pass --update-patch-lists=false to maintain it by hand." % patch_list.location))
+        positions = managed_positions(ctx, root, patch_list, patch_dir)
+        if positions and positions[-1] - positions[0] != len(positions) - 1:
+            fail(UserError("%s interleaves patches from %s with others; group them so their order is unambiguous." % (
+                patch_list.location,
+                patch_dir.path,
+            )))
+
+    edits = {}
+    added = {}
+    by_path = {file.path: file for file in files}
+    for patch_list in selected:
+        edits.setdefault(patch_list.path, [])
+        edits[patch_list.path] += _list_edits(
+            ctx,
+            root,
+            by_path[patch_list.path],
+            patch_list,
+            patch_dir,
+            target,
+            names,
+            renames,
+            command,
+            program,
+        )
+    if change != None:
+        for file in files:
+            edits.setdefault(file.path, [])
+            edits[file.path] += _version_edits(ctx, file, selected, change)
+    for rule in rules:
+        if any([rule in call_names(patch_list.call) for patch_list in selected]):
+            continue
+        calls = _calls_without_patches(files, rule)
+        if len(calls) != 1:
+            fail(UserError("Expected one rule named \"%s\" to add patches to, found %d%s. Add `patches = []` to the intended rule." % (
+                rule,
+                len(calls),
+                "".join([
+                    "\n  %s:%d" % (file.path.removeprefix(root + "/"), file.tokens[call.callee].line)
+                    for file, call in calls
+                ]),
+            )))
+        if names:
+            file, call = calls[0]
+            edits.setdefault(file.path, [])
+            added[file.path] = added.get(file.path, 0) + 1
+            edits[file.path] += _new_list_edits(ctx, root, file, call, patch_dir, target, names, command, program)
+
+    moved = PatchDir(path = target, only = names if patch_dir.only else [])
+    updates = {}
+    for path, file_edits in edits.items():
+        if not file_edits:
+            continue
+        updates[path] = _apply_edits(by_path[path].chars, file_edits)
+        holding = len([patch_list for patch_list in selected if patch_list.path == path])
+        _require_intact(ctx, root, by_path[path], updates[path], moved, names, holding, added.get(path, 0))
+    return updates, bool(selected or rules)

@@ -1,0 +1,29 @@
+"""Compares and replaces versions in text."""
+
+VersionBump = record(
+    old = str,
+    new = str,
+)
+
+def base_version(version: str) -> str:
+    """The upstream version, without the suffix of registry-only revisions."""
+    return version.partition(".bcr.")[0]
+
+def named_version(name: str) -> str:
+    """The version which a directory or ref is named after, or an empty string if it is not."""
+    version = name.removeprefix("v")
+    return version if version[:1].isdigit() else ""
+
+def replace_version(text: str, bump: VersionBump | None) -> str:
+    """Replaces a version, but not where it is merely part of a longer one."""
+    if bump == None or bump.old == "":
+        return text
+    parts = text.split(bump.old)
+    result = parts[0]
+    for index in range(1, len(parts)):
+        before = result
+        after = parts[index]
+        extends = before[-1:].isdigit() or before[-1:] == "." and before[-2:-1].isdigit() or \
+                  after[:1].isdigit() or after[:1] == "." and after[1:2].isdigit()
+        result += (bump.old if extends else bump.new) + after
+    return result

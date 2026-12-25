@@ -1,0 +1,40 @@
+name: Set up Bazel
+
+description: Bazel backed by a remote cache kept in GitHub Actions cache
+
+inputs:
+  cache-save:
+    description: "Whether the job publishes Bazel's caches at the end"
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - id: remote_cache
+      # There is no cache server for Intel macOS, where Bazel runs without a remote cache.
+      if: ${{ !(runner.os == 'macOS' && runner.arch == 'X64') }}
+      uses: silic0ns0ldier/bazel-github-actions-cache-v2@11169843f5e08bf7e0692eab0ebd002acf1988c8
+      with:
+        # Artifact names have to be unique within a run, which a matrix would violate.
+        log-artifact: ""
+        usage-artifact: ""
+        write: ${{ inputs.cache-save }}
+      continue-on-error: true
+
+    - uses: bazel-contrib/setup-bazel@0.19.2
+      with:
+        bazelisk-cache: true
+        bazelrc: |
+          startup --experimental_remote_repo_contents_cache
+          common --color=yes
+          common --curses=no
+          common --show_progress_rate_limit=5
+          # GH Actions runners are ephemeral, local disk caches offer no value.
+          common --repo_contents_cache=
+          common --remote_cache=${{ steps.remote_cache.outputs.grpc-url || '' }}
+          common --remote_upload_local_results=${{ steps.remote_cache.outputs.writable || 'false' }}
+          common --remote_downloader=${{ steps.remote_cache.outputs.grpc-url || '' }}
+          common --remote_downloader_local_fallback
+        cache-save: ${{ inputs.cache-save }}
+        repository-cache: false

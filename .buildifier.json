@@ -1,0 +1,9 @@
+{
+    "lint": "warn",
+    "warningsList": [
+        "-function-docstring-args",
+        "-function-docstring-return",
+        "-module-docstring",
+        "-name-conventions"
+    ]
+}

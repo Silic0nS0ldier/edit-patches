@@ -1,0 +1,36 @@
+"""Applies patches and exports them again, without anyone editing them."""
+
+load("./applying.axl", "apply_patches", "conflicting_files")
+load("./errors.axl", "UserError")
+load("./export.axl", "Edit", "check_target", "export_patches", "plan_lists")
+load("./patches.axl", "PatchSet", "require_readable", "stage_patch_set")
+load("./paths.axl", "temporary_dir")
+load("./sources.axl", "Source", "validate_source")
+load("./working_dir.axl", "prepare")
+
+# Patches have to be merged by hand. Nothing was changed.
+ConflictError = UserError.type()
+
+def stage_edit(ctx: TaskContext, edit: Edit) -> PatchSet:
+    """Reads the patches to edit, failing if it is evident that they could not be exported."""
+    validate_source(edit.source)
+    check_target(ctx, edit)
+    require_readable(ctx, edit.patch_dir.path, edit.patch_dir.only)
+    patch_set = stage_patch_set(ctx, edit.patch_dir)
+
+    # Report lists which cannot be updated before any editing takes place.
+    names = sorted(patch_set.original.keys())
+    plan_lists(ctx, edit, edit.source, names, {name: name for name in names}, None)
+    return patch_set
+
+def refresh_patches(ctx: TaskContext, edit: Edit, previous: Source | None):
+    """Replaces a patch set with what it is once applied to the source.
+
+    `previous` is the source which the patches are for, if known.
+    """
+    patch_set = stage_edit(ctx, edit)
+    working_dir = prepare(ctx, edit.source, temporary_dir(ctx, "edit-patches-"))
+    if not apply_patches(ctx, working_dir, patch_set, edit.source, previous):
+        conflicting = conflicting_files(ctx, working_dir)
+        fail(ConflictError("the patches do not apply" + (" to " + ", ".join(conflicting) if conflicting else "")))
+    export_patches(ctx, edit, working_dir, patch_set.original, patch_set.staged)

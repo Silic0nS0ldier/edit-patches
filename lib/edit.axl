@@ -1,0 +1,205 @@
+"""Edits a patch set, in a shell or a session."""
+
+load("./applying.axl", "apply_patches")
+load("./bazel_files.axl", "load_files")
+load("./check.axl", "check_source")
+load("./editing.axl", "editing_loop", "resolve_interactively")
+load("./errors.axl", "EXIT_CONFLICT", "EXIT_USAGE", "UsageError", "UserError")
+load("./export.axl", "Edit", "ListOptions", "upgraded_directory")
+load("./instructions.axl", "Instructions", "edit_command", "instructions_source", "program_name")
+load("./labels.axl", "find_workspace_root")
+load("./messages.axl", "info")
+load("./patch_lists.axl", "documented_lists")
+load("./patches.axl", "PatchDir", "require_readable")
+load("./paths.axl", "basename", "existing_path", "new_directory")
+load("./refreshing.axl", "ConflictError", "refresh_patches", "stage_edit")
+load("./sessions.axl", "export_from_shell", "new_session", "start_session")
+load("./shell.axl", "shell_quote")
+load("./sources.axl", "Source", "at_version", "infer_old_version", "normalize_ref", "normalize_sub_dir", "validate_source")
+load("./versions.axl", "VersionBump", "named_version")
+load("./working_dir.axl", "prepare")
+
+# Non-empty when a coding agent runs the command, which may well be given a terminal but
+# cannot use a shell in it. Matches what the Aspect CLI recognises.
+_AGENT_VARIABLES = [
+    "ASPECT_AGENT_KIND",
+    "ASPECT_AGENT_ID",
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "GEMINI_CLI",
+    "GEMINI_SESSION_ID",
+    "GROK_SESSION_ID",
+    "CURSOR_AGENT",
+    "AI_AGENT",
+]
+
+def _first_set(ctx: TaskContext, names: list[str]) -> str | None:
+    for name in names:
+        if ctx.std.env.var(name) not in [None, "", "0", "false"]:
+            return name
+    return None
+
+def _resolve_mode(ctx: TaskContext, mode: str, in_ci: str) -> str:
+    """Replaces the mode `auto`. An agent may well run in CI, where it can continue a session."""
+    if mode != "auto":
+        return mode
+    agent = _first_set(ctx, _AGENT_VARIABLES)
+    if agent == None and _first_set(ctx, ["CI"]) != None:
+        info(ctx, "Using --mode=%s, as CI is set." % in_ci)
+        return in_ci
+    if agent == None and ctx.std.io.stdin.is_tty:
+        return "shell"
+    info(ctx, "Using --mode=start, as %s. Use --mode=shell for a shell." % (
+        agent + " is set" if agent != None else "stdin is not a terminal"
+    ))
+    return "start"
+
+def perform_edit(ctx: TaskContext, edit: Edit, mode: str, previous: Source | None, command: str) -> int:
+    """Edits a patch set, or when upgrading only does so if there are conflicts.
+
+    `previous` is the source which the patches are for, if known. `command` is what was
+    asked for, without the program name and mode.
+    """
+    upgrading = edit.bump != None
+    mode = _resolve_mode(ctx, mode, in_ci = "refresh")
+    if mode != "shell":
+        ctx.std.env.set_var("GIT_TERMINAL_PROMPT", "0")
+    if mode == "refresh":
+        error, _ = catch(refresh_patches, ctx, edit, previous, types = [ConflictError])
+        if error != None:
+            ctx.std.process.exit(EXIT_CONFLICT, "%s. Nothing was changed. Resolve the conflicts with: %s %s --mode=start" % (
+                error.message[:1].upper() + error.message[1:],
+                program_name(ctx),
+                command,
+            ))
+        return 0
+
+    patch_set = stage_edit(ctx, edit)
+    if mode == "start":
+        return start_session(ctx, edit, patch_set, previous, upgrading)
+
+    session = new_session(ctx)
+    working_dir = prepare(ctx, edit.source, session)
+    finished = apply_patches(ctx, working_dir, patch_set, edit.source, previous) or resolve_interactively(ctx, working_dir)
+    if finished and not upgrading:
+        finished = editing_loop(ctx, working_dir, patch_set)
+    if not finished:
+        print("Aborting")
+        return 1
+    export_from_shell(ctx, session, edit, working_dir, patch_set)
+    return 0
+
+def _normalize_source(source: Source) -> Source:
+    source = Source(
+        type = source.type,
+        location = source.location,
+        ref = normalize_ref(source.ref),
+        sub_dir = normalize_sub_dir(source.sub_dir),
+    )
+    validate_source(source)
+    return source
+
+def _documented_instructions(ctx: TaskContext, patch_dir: PatchDir, files: list[str]) -> Instructions | None:
+    """The edit command there already is for a patch set, whose patches may all have been removed."""
+    root = find_workspace_root(ctx, patch_dir.path)
+    if root == None:
+        return None
+    found = documented_lists(ctx, root, load_files(ctx, root, [], files), patch_dir)
+    return found[0].instructions if found else None
+
+def _possible_versions(source: Source, patch_dir: PatchDir) -> list[str]:
+    """The versions a patch set may be for, going by names such as `rollup@5.0.1.patch` and `v5.0.1`."""
+    names = [name.removesuffix(".patch").rpartition("@")[2] for name in patch_dir.only]
+    return [named_version(name) for name in names + [basename(patch_dir.path), source.ref]]
+
+def _find_bump(ctx: TaskContext, source: Source, patch_dir: PatchDir) -> VersionBump:
+    old = infer_old_version(
+        source,
+        [ctx.args.old_version] if ctx.args.old_version != "" else _possible_versions(source, patch_dir),
+        ctx.args.upgrade_to,
+    )
+    if old == None:
+        ctx.std.process.exit(EXIT_USAGE, "Unable to tell which version %s is, or it already is %s. %s" % (
+            source.ref or source.location,
+            ctx.args.upgrade_to,
+            "Pass --old-version, or omit --upgrade-to and pass the new --ref or --url instead.",
+        ))
+    return VersionBump(old = old, new = ctx.args.upgrade_to)
+
+def _requested_command(ctx: TaskContext, source: Source, patch_dir: PatchDir, options: ListOptions) -> str:
+    root = find_workspace_root(ctx, patch_dir.path)
+    files = [file.removeprefix(root + "/") for file in options.files] if root != None else []
+    command = edit_command(ctx, source, patch_dir, options.rules, files)
+    for name, value in {
+        "upgrade-to": ctx.args.upgrade_to,
+        "old-version": ctx.args.old_version,
+        "move-to": new_directory(ctx, ctx.args.move_to) if ctx.args.move_to != "" else "",
+    }.items():
+        if value != "":
+            command += " --%s=%s" % (name, shell_quote(value.removeprefix(root + "/") if root != None else value))
+    if not options.update:
+        command += " --update-patch-lists=false"
+    if not options.instructions:
+        command += " --instructions=false"
+    return command
+
+def edit_source(ctx: TaskContext, source: Source) -> int:
+    """Implements `edit-patches git` and `edit-patches archive`."""
+    error, source = catch(_normalize_source, source, types = [UsageError])
+    if error != None:
+        ctx.std.process.exit(EXIT_USAGE, error.message)
+    if ctx.args.old_version != "" and ctx.args.upgrade_to == "":
+        ctx.std.process.exit(EXIT_USAGE, "--old-version requires --upgrade-to")
+    mode = _resolve_mode(ctx, ctx.args.mode, in_ci = "refresh" if ctx.args.upgrade_to != "" else "check")
+    options = ListOptions(
+        update = ctx.args.update_patch_lists,
+        instructions = ctx.args.instructions,
+        rules = ctx.args.rule,
+        files = [existing_path(ctx, path) for path in ctx.args.bazel_file],
+    )
+    path = new_directory(ctx, ctx.args.patch_dir)
+    patch_dir = PatchDir(path = path, only = ctx.args.patch)
+    instructions = _documented_instructions(ctx, patch_dir, options.files)
+    if not ctx.std.fs.exists(path) and instructions == None:
+        if mode in ["refresh", "check"] or ctx.args.move_to != "" or ctx.args.upgrade_to != "":
+            ctx.std.process.exit(1, "Patch directory does not exist: " + path)
+        info(ctx, "%s does not exist yet, starting a new patch set." % path)
+    if (options.rules or options.files) and (not options.update or find_workspace_root(ctx, path) == None):
+        ctx.std.process.exit(EXIT_USAGE, "--rule and --bazel-file require patch list updates and a patch directory inside a Bazel workspace.")
+    for name in ctx.args.patch:
+        if "/" in name or not name.endswith(".patch"):
+            ctx.std.process.exit(EXIT_USAGE, "--patch takes the name of a .patch file in the patch directory, not " + name)
+    if mode == "check":
+        for option, value in {"--move-to": ctx.args.move_to, "--upgrade-to": ctx.args.upgrade_to}.items():
+            if value != "":
+                ctx.std.process.exit(EXIT_USAGE, option + " cannot be combined with --mode=check")
+        ctx.std.env.set_var("GIT_TERMINAL_PROMPT", "0")
+        require_readable(ctx, path, patch_dir.only)
+        return check_source(ctx, source, patch_dir, options)
+
+    target = new_directory(ctx, ctx.args.move_to) if ctx.args.move_to != "" else path
+    command = _requested_command(ctx, source, patch_dir, options)
+    if ctx.args.upgrade_to != "":
+        bump = _find_bump(ctx, source, patch_dir)
+        if ctx.args.move_to == "":
+            target = upgraded_directory(ctx, path, bump)
+        print("Upgrading %s from %s to %s" % (path, bump.old, bump.new))
+        return perform_edit(ctx, Edit(
+            source = at_version(source, bump),
+            patch_dir = patch_dir,
+            target = target,
+            bump = bump,
+            options = options,
+        ), mode, source, command)
+
+    previous = None
+    if instructions != None:
+        _, previous = catch(instructions_source, instructions, types = [UserError])
+    return perform_edit(ctx, Edit(
+        source = source,
+        patch_dir = patch_dir,
+        target = target,
+        bump = None,
+        options = options,
+    ), mode, previous, command)

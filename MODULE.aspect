@@ -1,0 +1,13 @@
+use_task(
+    "edit_patches.axl",
+    "edit_patches",
+    "git",
+    "archive",
+    "finish",
+    "abort",
+    "check",
+    "upgrade",
+    "clean",
+)
+
+use_feature("feature.axl", "EditPatches")

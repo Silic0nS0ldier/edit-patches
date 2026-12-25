@@ -1,0 +1,115 @@
+"""The command to edit a patch set, as kept in a comment above its patch lists."""
+
+load("./errors.axl", "UserError")
+load("./labels.axl", "find_workspace_root")
+load("./patches.axl", "PatchDir")
+load("./paths.axl", "entry_path", "existing_path", "new_directory")
+load("./shell.axl", "shell_quote", "shell_split")
+load("./sources.axl", "Source", "SourceType", "normalize_ref", "normalize_sub_dir", "without_credentials")
+load("../settings.axl", "EditPatchesSettings")
+
+_COMMAND_GROUP = "edit-patches"
+_COMMAND_KINDS = ["git", "archive"]
+_INSTRUCTIONS_HEADING = "# To edit these patches, run from the workspace root:"
+
+Instructions = record(
+    kind = str,
+    options = dict[str, list[str]],
+)
+
+def program_name(ctx: TaskContext) -> str:
+    """What to call the Aspect CLI in instructions and advice."""
+    configured = ctx.traits[EditPatchesSettings].program
+    if configured != "":
+        return configured
+    if ctx.std.process.which("aspect") == None and ctx.std.process.which("aspect-cli") != None:
+        return "aspect-cli"
+    return "aspect"
+
+def patch_dir_argument(ctx: TaskContext, patch_dir: str) -> str:
+    root = find_workspace_root(ctx, patch_dir)
+    if root == None or root == patch_dir:
+        return "." if root != None else patch_dir
+    return patch_dir.removeprefix(root + "/")
+
+def edit_command(ctx: TaskContext, source: Source, patch_dir: PatchDir, rules: list[str], files: list[str]) -> str:
+    """The task invocation which edits the patch set, without the program name."""
+    options = [("patch-dir", patch_dir_argument(ctx, patch_dir.path))]
+    options += [("patch", name) for name in patch_dir.only]
+    if source.type == SourceType("git"):
+        options += [("repo", without_credentials(source.location)), ("ref", source.ref)]
+    else:
+        options.append(("url", without_credentials(source.location)))
+    if source.sub_dir != "":
+        options.append(("sub-dir", source.sub_dir))
+    options += [("rule", rule) for rule in rules]
+    options += [("bazel-file", file) for file in files]
+    return " ".join(
+        ["edit-patches", source.type.value] +
+        ["--%s=%s" % (name, shell_quote(value)) for name, value in options],
+    )
+
+def upgrade_command(ctx: TaskContext, patch_dir: PatchDir, version: str, files: list[str], old_version: str = "") -> str:
+    """The task invocation which upgrades the patch set, without the program name."""
+    options = [("patch-dir", patch_dir_argument(ctx, patch_dir.path)), ("version", version)]
+    options += [("old-version", old_version)] if old_version != "" else []
+    options += [("patch", name) for name in patch_dir.only]
+    options += [("bazel-file", file) for file in files]
+    return " ".join(["edit-patches upgrade"] + ["--%s=%s" % (name, shell_quote(value)) for name, value in options])
+
+def instruction_lines(command: str) -> list[str]:
+    return [_INSTRUCTIONS_HEADING, "#   " + command]
+
+def command_start(comment: str) -> int:
+    """Where the edit command starts in a comment, or -1 if it has none."""
+    for kind in _COMMAND_KINDS:
+        position = comment.find(_COMMAND_GROUP + " " + kind + " --")
+        if position != -1:
+            return position
+    return -1
+
+def parse_instructions(comment: str) -> Instructions | None:
+    """The edit command in a comment, if it has one."""
+    start = command_start(comment)
+    if start == -1:
+        return None
+    words = shell_split(comment[start:].removeprefix(_COMMAND_GROUP))
+    options = {}
+    name = None
+    for word in words[1:]:
+        if name != None:
+            options.setdefault(name, []).append(word)
+            name = None
+        elif word.startswith("--"):
+            key, separator, value = word[2:].partition("=")
+            if separator == "":
+                name = key
+            else:
+                options.setdefault(key, []).append(value)
+    return Instructions(kind = words[0], options = options)
+
+def instructions_patch_dir(ctx: TaskContext, root: str, instructions: Instructions) -> str | None:
+    """The patch directory, which need not exist as Git does not keep those without patches."""
+    value = instructions.options.get("patch-dir", [""])[-1]
+    if value == "":
+        return None
+    error, path = catch(new_directory, ctx, entry_path(root, value), types = [UserError])
+    return path if error == None else None
+
+def instructions_files(ctx: TaskContext, root: str, instructions: Instructions) -> list[str]:
+    """The additional files with patch lists, which are relative to the workspace root."""
+    return [existing_path(ctx, entry_path(root, file)) for file in instructions.options.get("bazel-file", [])]
+
+def instructions_source(instructions: Instructions) -> Source:
+    """The source which edit instructions are for."""
+    options = {name: values[-1] for name, values in instructions.options.items()}
+    required = ["patch-dir"] + (["repo", "ref"] if instructions.kind == "git" else ["url"])
+    missing = ["--" + name for name in required if options.get(name, "") == ""]
+    if missing:
+        fail(UserError("edit instructions lack " + ", ".join(missing)))
+    return Source(
+        type = SourceType(instructions.kind),
+        location = options["repo"] if instructions.kind == "git" else options["url"],
+        ref = normalize_ref(options.get("ref", "")),
+        sub_dir = normalize_sub_dir(options.get("sub-dir", "")),
+    )

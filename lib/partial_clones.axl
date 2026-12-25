@@ -1,0 +1,160 @@
+"""Fetches no more of a Git repository than checking a patch set takes."""
+
+load("./caches.axl", "cache_key", "cache_root", "cached")
+load("./errors.axl", "CommandError")
+load("./paths.axl", "basename")
+load("./process.axl", "capture", "command_output", "run")
+load("./remotes.axl", "with_retries")
+load("./sources.axl", "Source", "is_commit_id")
+load("./working_dir.axl", "WORKTREE_CONFIG", "WorkingDir", "is_partial")
+
+def check_repository(ctx: TaskContext, repo: str) -> str:
+    """A bare repository which only holds what checks have needed so far."""
+
+    def create(path: str):
+        run(ctx, "git", ["init", "--quiet", "--bare", path])
+        for argv in [
+            ["remote", "add", "origin", repo],
+            # Lets each worktree check out different files.
+            ["config", "extensions.worktreeConfig", "true"],
+            ["config", "--unset", "core.bare"],
+            ["config", "--worktree", "core.bare", "true"],
+        ]:
+            run(ctx, "git", ["--git-dir=" + path] + argv)
+
+    name = cache_key(repo) + "-" + basename(repo).removesuffix(".git") + ".git"
+    return cached(ctx, cache_root(ctx) + "/check-cache/" + name, create)
+
+def resolve_commit(ctx: TaskContext, git_dir: str, ref: str) -> (str | None, bool):
+    """The commit a ref refers to and whether that is final, fetching it if needed.
+
+    Commits and tags are taken to be immutable, and are only ever fetched once.
+    """
+    candidates = [("refs/tags/" + ref, "tags/" + ref, True), ("refs/heads/" + ref, "heads/" + ref, False)]
+    if is_commit_id(ref):
+        candidates = [(ref, "commits/" + ref, True)]
+    for remote, name, immutable in candidates:
+        local = "refs/edit-patches/" + name
+        known = immutable and command_output(
+            ctx,
+            "git",
+            ["--git-dir=" + git_dir, "show-ref", "--verify", "--quiet", local],
+        ).code == 0
+        if not known:
+            error, _ = catch(
+                with_retries,
+                ctx,
+                "origin",
+                lambda: capture(ctx, "git", ["--git-dir=" + git_dir, "fetch", "--depth=1", "--filter=blob:none", "--no-tags", "origin", "+" + remote + ":" + local]),
+                ref = "HEAD" if is_commit_id(ref) else remote,
+                repository = ["--git-dir=" + git_dir],
+                types = [CommandError],
+            )
+            known = error == None
+        if known:
+            return capture(ctx, "git", ["--git-dir=" + git_dir, "rev-parse", local + "^{commit}"]), immutable
+    return None, False
+
+def _abbreviates(short: str, full: str) -> bool:
+    return len(short) >= 7 and is_commit_id(full) and full.startswith(short)
+
+def same_commit(ctx: TaskContext, documented: Source, actual: Source) -> bool:
+    """Whether the refs of two sources, which may be abbreviated or tags, are for the same commit."""
+    if _abbreviates(documented.ref, actual.ref) or _abbreviates(actual.ref, documented.ref):
+        return True
+    commits = [
+        source.ref if is_commit_id(source.ref) else resolve_commit(ctx, check_repository(ctx, source.location), source.ref)[0]
+        for source in [documented, actual]
+    ]
+    if commits[0] != None and commits[1] != None:
+        return commits[0] == commits[1]
+    if commits[0] != None and _abbreviates(actual.ref, commits[0]):
+        return True
+    if commits[1] != None and _abbreviates(documented.ref, commits[1]):
+        return True
+    return False
+
+def affected_paths(patches: dict[str, str], sub_dir: str) -> list[str] | None:
+    """The files which applying and exporting the patches reads, or None if any path is Git-quoted."""
+    names = {}
+    for content in patches.values():
+        for line in content.split("\n"):
+            for prefix in ["diff --git \"", "--- \"a/", "+++ \"b/", "rename from \"", "rename to \"", "copy from \"", "copy to \""]:
+                if line.startswith(prefix):
+                    return None
+            if line.startswith("diff --git a/"):
+                rest = line.removeprefix("diff --git a/").rstrip("\r")
+                mid = (len(rest) - 3) // 2
+                if len(rest) >= 3 and (len(rest) - 3) % 2 == 0 and rest[mid:mid + 3] == " b/" and rest[:mid] == rest[mid + 3:]:
+                    names[rest[:mid]] = True
+            for prefix in ["--- a/", "+++ b/", "rename from ", "rename to ", "copy from ", "copy to "]:
+                if line.startswith(prefix):
+                    names[line.removeprefix(prefix).split("\t")[0].rstrip("\r")] = True
+    paths = {}
+    for name in names:
+        path = (sub_dir.strip("/") + "/" if sub_dir != "" else "") + name
+        paths[path] = True
+        parts = path.split("/")
+        for depth in range(len(parts)):
+            paths["/".join(parts[:depth] + [".gitattributes"])] = True
+    return sorted(paths.keys())
+
+def fetch_preimages(ctx: TaskContext, working_dir: WorkingDir, patches: dict[str, str]):
+    """Has a partial clone hold the files which patches were made from, if its history has those.
+
+    Patches abbreviate the names of these, by which Git only finds what it already has.
+    """
+    repository = ["-C", working_dir.dir]
+    if not is_partial(ctx, repository):
+        return
+    wanted = {
+        line.removeprefix("index ").partition("..")[0]: True
+        for content in patches.values()
+        for line in content.split("\n")
+        if line.startswith("index ") and line.removeprefix("index ").partition("..")[0].strip("0") != ""
+    }
+    history = capture(
+        ctx,
+        "git",
+        ["--literal-pathspecs", "log", "--all", "--no-renames", "--raw", "--no-abbrev", "--format=", "--"] +
+        (affected_paths(patches, working_dir.sub_dir) or []),
+        working_dir.dir,
+    )
+    blobs = {blob: True for line in history.split("\n") if line.startswith(":") for blob in line.split(" ")[2:4]}
+    for blob in blobs:
+        if any([blob.startswith(name) for name in wanted]):
+            with_retries(ctx, "origin", lambda: capture(ctx, "git", repository + ["cat-file", "-s", blob]), repository = repository)
+
+def prepare_sparse(ctx: TaskContext, source: Source, git_dir: str, commit: str, patches: dict[str, str], temp_dir: str) -> WorkingDir | None:
+    """Checks out only the files the patches affect. Git fetches the content of just these."""
+    affected = affected_paths(patches, source.sub_dir)
+    if affected == None:
+        return None
+    worktree = temp_dir + "/sparse"
+    patterns = []
+    for path in affected:
+        for special in ["\\", "*", "?", "["]:
+            path = path.replace(special, "\\" + special)
+        patterns.append("/" + path)
+    for argv, cwd in [
+        (["--git-dir=" + git_dir, "worktree", "prune"], None),
+        (["--git-dir=" + git_dir, "worktree", "add", "--no-checkout", "--detach", worktree, commit], None),
+    ] + [
+        (["config", "--worktree", name, value], worktree)
+        for name, value in WORKTREE_CONFIG.items()
+    ] + [
+        (["sparse-checkout", "set", "--no-cone"] + patterns, worktree),
+    ]:
+        if command_output(ctx, "git", argv, cwd).code != 0:
+            return None
+    checkout = lambda: capture(ctx, "git", ["read-tree", "--reset", "-u", "HEAD"], worktree)
+    error, _ = catch(with_retries, ctx, "origin", checkout, repository = ["-C", worktree], types = [CommandError])
+    if error != None:
+        return None
+    return WorkingDir(
+        dir = worktree,
+        root = worktree,
+        base_commit = commit,
+        branch = "HEAD",
+        sub_dir = source.sub_dir,
+    )

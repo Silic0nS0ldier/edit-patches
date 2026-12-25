@@ -1,0 +1,14 @@
+"""Settings which the tasks share, to be changed from `config.axl`."""
+
+EditPatchesSettings = trait(
+    program = attr(
+        str,
+        default = "",
+        description = "How the Aspect CLI is called in edit instructions and advice. Defaults to whichever of aspect/aspect-cli is installed.",
+    ),
+    cache_dir = attr(
+        str,
+        default = "",
+        description = "Absolute path of the directory for caches and sessions. Defaults to ~/.cache/edit-patches.",
+    ),
+)

@@ -1,0 +1,260 @@
+"""A tokenizer for Starlark, and just enough of a parser to find calls and lists.
+
+Positions are kept so that edits can be limited to the text which has to change.
+
+Parameters which take every character or token of a file are only annotated as `list`,
+as each call would otherwise check every one of them.
+"""
+
+Token = record(
+    # "string", "name" or "symbol".
+    kind = str,
+    # Without quotes for strings.
+    text = str,
+    start = int,
+    end = int,
+    # The index of the innermost open bracket around it, or -1.
+    parent = int,
+    line = int,
+    # Whether it is the first on its line.
+    first = bool,
+)
+
+Comment = record(
+    text = str,
+    start = int,
+    end = int,
+    first = bool,
+)
+
+# A `callee(...)`, by the indices of its tokens.
+Call = record(
+    callee = int,
+    open = int,
+    close = int,
+    # The tokens of keyword arguments.
+    arguments = dict[str, list],
+)
+
+Element = record(
+    # As written, such as `Label("//:a.patch")`.
+    raw = str,
+    value = field(str, default = ""),
+    start = field(int, default = -1),
+    end = field(int, default = -1),
+    # Comments on the lines above it, and after it.
+    above = list[str],
+    trailing = list[str],
+)
+
+ListBody = record(
+    elements = list[Element],
+    # Whether it consists of string literals only.
+    literal = bool,
+    # Comments which are not about an element.
+    heading = list[str],
+    footer = list[str],
+)
+
+def string_end(chars: list, start: int) -> int:
+    """The exclusive end index of the string literal starting at `start`."""
+    quote = chars[start]
+    triple = chars[start:start + 3] == [quote, quote, quote]
+    skip = start + (3 if triple else 1)
+    for i in range(skip, len(chars)):
+        if i < skip:
+            continue
+        if chars[i] == "\\":
+            skip = i + 2
+        elif triple and chars[i:i + 3] == [quote, quote, quote]:
+            return i + 3
+        elif not triple and chars[i] == quote:
+            return i + 1
+        elif not triple and chars[i] == "\n":
+            return i
+    return len(chars)
+
+def tokenize(chars: list) -> (list, dict, dict):
+    """Returns the tokens, comments by line, and a map from open to close bracket token."""
+    tokens = []
+    comments = {}
+    closers = {}
+    stack = []
+    skip = 0
+    line = 1
+    first = True  # Whether nothing but whitespace precedes on this line.
+    for i in range(len(chars)):
+        if i < skip:
+            continue
+        c = chars[i]
+        if c == "\n":
+            line += 1
+            first = True
+        if c.isspace() or c == "\\":
+            continue
+        parent = stack[-1] if stack else -1
+        end = i + 1
+        if c == "#":
+            for end in range(i, len(chars) + 1):
+                if end == len(chars) or chars[end] == "\n":
+                    break
+            text = "".join(chars[i:end]).rstrip()
+            comments[line] = Comment(start = i, end = i + len(text), text = text, first = first)
+        elif c in "\"'":
+            end = string_end(chars, i)
+            width = 3 if chars[i:i + 3] == [c, c, c] and end - i >= 6 else 1
+            start = i
+            if tokens and tokens[-1].end == i and tokens[-1].text in ["r", "b", "rb", "br"]:
+                start = tokens.pop().start
+            text = "".join(chars[i + width:end - width])
+            tokens.append(Token(
+                kind = "string",
+                text = text,
+                start = start,
+                end = end,
+                parent = parent,
+                line = line,
+                first = first,
+            ))
+            line += text.count("\n")
+        elif c.isalnum() or c == "_":
+            for end in range(i, len(chars) + 1):
+                if end == len(chars) or not (chars[end].isalnum() or chars[end] == "_"):
+                    break
+            tokens.append(Token(
+                kind = "name",
+                text = "".join(chars[i:end]),
+                start = i,
+                end = end,
+                parent = parent,
+                line = line,
+                first = first,
+            ))
+        else:
+            if c in "=!<>+-*/%|&^" and chars[i + 1:i + 2] == ["="]:
+                end = i + 2
+            if c in ")]}" and stack:
+                closers[stack.pop()] = len(tokens)
+                parent = stack[-1] if stack else -1
+            tokens.append(Token(
+                kind = "symbol",
+                text = "".join(chars[i:end]),
+                start = i,
+                end = end,
+                parent = parent,
+                line = line,
+                first = first,
+            ))
+            if c in "([{":
+                stack.append(len(tokens) - 1)
+        first = False
+        skip = end
+    return tokens, comments, closers
+
+def is_symbol(tokens: list, index: int, text: str) -> bool:
+    return 0 <= index and index < len(tokens) and tokens[index].kind == "symbol" and tokens[index].text == text
+
+def find_line_start(chars: list, position: int) -> int:
+    for i in range(position, 0, -1):
+        if chars[i - 1] == "\n":
+            return i
+    return 0
+
+def line_indent(chars: list, position: int) -> str:
+    """The whitespace which starts the line of a position."""
+    indent = ""
+    for i in range(find_line_start(chars, position), position):
+        if chars[i] not in " \t":
+            break
+        indent += chars[i]
+    return indent
+
+def parse_calls(tokens: list, closers: dict) -> dict:
+    """Maps the open bracket of every `callee(...)` to its keyword arguments."""
+    calls = {}
+    for open, close in closers.items():
+        if is_symbol(tokens, open, "(") and open > 0 and tokens[open - 1].kind == "name":
+            calls[open] = Call(callee = open - 1, open = open, close = close, arguments = {})
+    for index, token in enumerate(tokens):
+        if token.kind != "name" or token.parent not in calls or not is_symbol(tokens, index + 1, "="):
+            continue
+        call = calls[token.parent]
+        values = []
+        for value in range(index + 2, call.close):
+            if tokens[value].parent == call.open and is_symbol(tokens, value, ","):
+                break
+            values.append(tokens[value])
+        call.arguments[token.text] = values
+    return calls
+
+def call_names(call: Call | None) -> list[str]:
+    if call == None:
+        return []
+    return [
+        call.arguments[key][0].text
+        for key in ["name", "module_name"]
+        if key in call.arguments and len(call.arguments[key]) == 1 and call.arguments[key][0].kind == "string"
+    ]
+
+def literals(call: Call | None, name: str) -> list[str]:
+    """The strings an argument holds, or nothing when it is not entirely literal."""
+    values = call.arguments.get(name, []) if call != None else []
+    if any([v.kind == "name" or v.kind == "symbol" and v.text not in ["[", "]", ","] for v in values]):
+        return []
+    return [v.text for v in values if v.kind == "string"]
+
+def parse_elements(chars: list, tokens: list, comments: dict, open: int, close: int) -> ListBody:
+    """Splits a list into elements, attaching comments to the element they describe."""
+    groups = []
+    group = []
+    for index in range(open + 1, close + 1):
+        if index == close or tokens[index].parent == open and is_symbol(tokens, index, ","):
+            if group:
+                groups.append(group)
+            group = []
+        else:
+            group.append(tokens[index])
+
+    elements = []
+    literal = True
+    for group in groups:
+        strings = [t for t in group if t.kind == "string"]
+        shape = [t.text for t in group if t.kind != "string"]
+        if len(strings) != 1 or shape not in [[], ["Label", "(", ")"]]:
+            literal = False
+        elements.append(Element(
+            raw = "".join(chars[group[0].start:group[-1].end]),
+            value = strings[0].text if strings else "",
+            start = group[0].start,
+            end = group[-1].end,
+            above = [],
+            trailing = [],
+        ))
+
+    heading = []
+    footer = []
+    for line in range(tokens[open].line, tokens[close].line + 1):
+        comment = comments.get(line)
+        if comment == None or comment.start < tokens[open].start or comment.start > tokens[close].start:
+            continue
+        if any([e.start < comment.start and comment.start < e.end for e in elements]):
+            continue
+        before = [e for e in elements if e.end <= comment.start]
+        after = [e for e in elements if e.start > comment.start]
+        previous_end = before[-1].end if before else tokens[open].end
+        if "\n" not in chars[previous_end:comment.start]:
+            (before[-1].trailing if before else heading).append(comment.text)
+        elif after:
+            after[0].above.append(comment.text)
+        else:
+            footer.append(comment.text)
+    return ListBody(elements = elements, literal = literal, heading = heading, footer = footer)
+
+def comments_above(comments: dict, line: int) -> list[Comment]:
+    """The comment-only lines directly above a line, nearest first."""
+    block = []
+    for above in range(line - 1, 0, -1):
+        if above not in comments or not comments[above].first:
+            break
+        block.append(comments[above])
+    return block

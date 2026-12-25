@@ -1,0 +1,93 @@
+bazel_dep(name = "platforms", version = "1.0.0")
+bazel_dep(name = "rules_shell", version = "0.6.1")
+bazel_dep(name = "zip", version = "3.0")
+
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_file(
+    name = "aspect_cli_linux_aarch64",
+    downloaded_file_path = "aspect-cli",
+    executable = True,
+    sha256 = "ead5d2b84784a866d480b46a916fe3d78d1c7564d548355d75336560b1f9a343",
+    urls = ["https://github.com/aspect-build/aspect-cli/releases/download/v2026.51.20/aspect-cli-aarch64-unknown-linux-musl"],
+)
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+_GIT_BUILD_FILE = """\
+exports_files(["bin/git"])
+
+filegroup(
+    name = "dist",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            "bin/git",
+            "libexec/git-core/git-credential-manager",
+            "libexec/git-core/git-lfs",
+            "libexec/git-core/*.so",
+            "share/locale/**",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)
+"""
+
+_GIT_RELEASE = "v2.56.1-1"
+
+_GIT_ASSET_VERSION = "v2.56.1-43cd244"
+
+_GIT_URL_PREFIX = "https://github.com/desktop/dugite-native/releases/download/" + _GIT_RELEASE + "/dugite-native-" + _GIT_ASSET_VERSION + "-"
+
+http_archive(
+    name = "git_linux_aarch64",
+    build_file_content = _GIT_BUILD_FILE,
+    sha256 = "6b6ee4dd181bc513d4a5b63be9ddfd11c629c870a6bcd4fa5485ab9348f6e8be",
+    url = _GIT_URL_PREFIX + "ubuntu-arm64.tar.gz",
+)
+
+http_archive(
+    name = "git_linux_x86_64",
+    build_file_content = _GIT_BUILD_FILE,
+    sha256 = "ec5d29407d0cf0a0cbd00bbd89b79a91a8213c03581893fcc5e3709387c9ca19",
+    url = _GIT_URL_PREFIX + "ubuntu-x64.tar.gz",
+)
+
+http_archive(
+    name = "git_macos_aarch64",
+    build_file_content = _GIT_BUILD_FILE,
+    sha256 = "50d3cc0c2370304a137f52083912607b458fd05b2e1fed323379a8d264b5582a",
+    url = _GIT_URL_PREFIX + "macOS-arm64.tar.gz",
+)
+
+http_archive(
+    name = "git_macos_x86_64",
+    build_file_content = _GIT_BUILD_FILE,
+    sha256 = "4522e2bdcc52c8f205f5fe561d337a24fa0a16d190ac47eb85fcc09a5fdb9da4",
+    url = _GIT_URL_PREFIX + "macOS-x64.tar.gz",
+)
+
+http_file(
+    name = "aspect_cli_linux_x86_64",
+    downloaded_file_path = "aspect-cli",
+    executable = True,
+    sha256 = "fe5b23bf07f829c262fd60ad2e9cf150e5585fffd774e2e7d026c91a31e4b3ca",
+    urls = ["https://github.com/aspect-build/aspect-cli/releases/download/v2026.51.20/aspect-cli-x86_64-unknown-linux-musl"],
+)
+
+http_file(
+    name = "aspect_cli_macos_aarch64",
+    downloaded_file_path = "aspect-cli",
+    executable = True,
+    sha256 = "16be1fa40f7457915007e97ef94da57417402d27cd756dda31d843a167209d68",
+    urls = ["https://github.com/aspect-build/aspect-cli/releases/download/v2026.51.20/aspect-cli-aarch64-apple-darwin"],
+)
+
+http_file(
+    name = "aspect_cli_macos_x86_64",
+    downloaded_file_path = "aspect-cli",
+    executable = True,
+    sha256 = "47bf35bf8de419e92d28bcc0100271a7772a983b18e9e436498aa98eb7e6587b",
+    urls = ["https://github.com/aspect-build/aspect-cli/releases/download/v2026.51.20/aspect-cli-x86_64-apple-darwin"],
+)

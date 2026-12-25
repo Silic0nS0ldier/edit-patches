@@ -1,0 +1,38 @@
+"""Quotes and splits shell words."""
+
+_SAFE_SHELL_CHARACTERS = "@%+=:,./-_"
+
+def shell_quote(value: str) -> str:
+    if value != "" and all([c.isalnum() or c in _SAFE_SHELL_CHARACTERS for c in value.elems()]):
+        return value
+    return "'" + value.replace("'", "'\\''") + "'"
+
+def shell_split(value: str) -> list[str]:
+    """Splits a command into words, resolving quotes and escapes."""
+    words = []
+    word = None
+    quote = ""
+    escaped = False
+    for c in value.elems():
+        if escaped:
+            word = (word or "") + c
+            escaped = False
+        elif c == "\\" and quote != "'":
+            escaped = True
+        elif quote != "":
+            if c == quote:
+                quote = ""
+            else:
+                word += c
+        elif c in "'\"":
+            quote = c
+            word = word or ""
+        elif c.isspace():
+            if word != None:
+                words.append(word)
+            word = None
+        else:
+            word = (word or "") + c
+    if word != None:
+        words.append(word)
+    return words

@@ -1,0 +1,45 @@
+"""Locates the workspace and its packages, and resolves labels within it."""
+
+load("./paths.axl", "dirname", "is_file")
+
+_WORKSPACE_MARKERS = ["MODULE.bazel", "REPO.bazel", "WORKSPACE.bazel", "WORKSPACE"]
+BUILD_FILES = ["BUILD.bazel", "BUILD"]
+
+# The file in which a label is written.
+Origin = record(
+    path = str,
+    # The names by which its workspace may refer to itself.
+    own_names = list[str],
+)
+
+def _ancestors(path: str) -> list[str]:
+    parts = path.split("/")
+    return ["/".join(parts[:count]) for count in range(len(parts), 0, -1)]
+
+def has_file(ctx: TaskContext, directory: str, names: list[str]) -> bool:
+    return any([is_file(ctx, directory + "/" + name) for name in names])
+
+def find_workspace_root(ctx: TaskContext, directory: str) -> str | None:
+    for ancestor in _ancestors(directory):
+        if has_file(ctx, ancestor, _WORKSPACE_MARKERS):
+            return ancestor
+    return None
+
+def find_package_dir(ctx: TaskContext, root: str, directory: str) -> str:
+    for ancestor in _ancestors(directory):
+        if ancestor == root or has_file(ctx, ancestor, BUILD_FILES):
+            return ancestor
+    return root
+
+def resolve_label(ctx: TaskContext, root: str, origin: Origin, label: str) -> str | None:
+    """The file a label refers to, if in the main repository."""
+    for prefix in ["@@", "@"] + ["@" + name for name in origin.own_names]:
+        if label.startswith(prefix + "//"):
+            label = label[len(prefix):]
+    if label.startswith("@"):
+        return None
+    if label.startswith("//"):
+        package, _, name = label[2:].partition(":")
+        return "/".join([part for part in [root, package, name] if part != ""])
+    package_dir = root if origin.path.endswith("MODULE.bazel") else find_package_dir(ctx, root, dirname(origin.path))
+    return package_dir + "/" + label.removeprefix(":")

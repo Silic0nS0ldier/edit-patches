@@ -1,0 +1,17 @@
+# The archives GitHub makes of tags, which `aspect axl add` uses, only hold what is needed
+# to use the module.
+/.aspect export-ignore
+/.bazelrc export-ignore
+/.bazelversion export-ignore
+/.buildifier.json export-ignore
+/.devcontainer export-ignore
+/.gitattributes export-ignore
+/.github export-ignore
+/.gitignore export-ignore
+/.vscode export-ignore
+/docs export-ignore
+/dprint.json export-ignore
+/BUILD.bazel export-ignore
+/MODULE.bazel export-ignore
+/MODULE.bazel.lock export-ignore
+/tests export-ignore

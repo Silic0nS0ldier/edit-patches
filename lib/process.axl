@@ -1,0 +1,48 @@
+"""Runs other programs."""
+
+load("./errors.axl", "CommandError")
+load("./sources.axl", "without_credentials")
+
+CommandOutput = record(
+    stdout = str,
+    stderr = str,
+    # None if a signal ended the program.
+    code = int | None,
+)
+
+def _describe(program: str, argv: list[str]) -> str:
+    return " ".join([program] + [without_credentials(arg) for arg in argv])
+
+def _describe_exit(code: int | None) -> str:
+    return "was killed by a signal" if code == None else "exited with code %d" % code
+
+def command_output(ctx: TaskContext, program: str, argv: list[str], cwd: str | None = None) -> CommandOutput:
+    """Runs a program and captures its output, whether or not it succeeds."""
+    command = ctx.std.process.command(program).args(argv)
+    if cwd != None:
+        command.current_dir(cwd)
+    result = command.stdout("piped").stderr("piped").spawn().wait_with_output()
+    return CommandOutput(
+        stdout = result.stdout,
+        stderr = result.stderr,
+        code = result.status.code,
+    )
+
+def run(ctx: TaskContext, program: str, argv: list[str], cwd: str | None = None):
+    """Runs a program, failing if it does."""
+    command = ctx.std.process.command(program).args(argv)
+    if cwd != None:
+        command.current_dir(cwd)
+    status = command.spawn().wait()
+    if not status.success:
+        fail(CommandError("%s %s" % (_describe(program, argv), _describe_exit(status.code))))
+
+def capture(ctx: TaskContext, program: str, argv: list[str], cwd: str | None = None) -> str:
+    result = command_output(ctx, program, argv, cwd)
+    if result.code != 0:
+        fail(CommandError("%s %s: %s" % (_describe(program, argv), _describe_exit(result.code), result.stderr.strip())))
+    return result.stdout.strip()
+
+def progress_flag(ctx: TaskContext) -> list[str]:
+    """Has Git show progress, which it does not by itself as the CLI passes on its output."""
+    return ["--progress"] if ctx.std.io.stderr.is_tty else []

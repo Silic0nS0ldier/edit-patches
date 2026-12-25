@@ -1,0 +1,25 @@
+"""Copes with connections to Git servers which are lost."""
+
+load("@std//time.axl", "time")
+load("./errors.axl", "CommandError")
+load("./messages.axl", "info")
+load("./process.axl", "command_output")
+
+_DELAYS_MS = [1000, 4000]
+
+def with_retries(ctx: TaskContext, remote: str, attempt: typing.Callable[[], typing.Any], ref: str = "HEAD", repository: list[str] = []) -> typing.Any:
+    """Has `attempt` run commands which access a remote, again should the connection be lost.
+
+    Git exits with the same status whatever went wrong. That a remote does answer and
+    has the ref rules out what trying again would not help with, such as a wrong URL.
+    `repository` has the options for Git to find the one with the remote, if that is a name.
+    """
+    for delay in _DELAYS_MS:
+        error, result = catch(attempt, types = [CommandError])
+        if error == None:
+            return result
+        if command_output(ctx, "git", repository + ["ls-remote", "--exit-code", remote, ref]).code != 0:
+            fail(error)
+        info(ctx, "Trying again, as the connection seems to have been lost.")
+        time.sleep(delay)
+    return attempt()

@@ -1,0 +1,209 @@
+"""Prepares a Git worktree of a source for patches to be applied to."""
+
+load("./archives.axl", "cached_archive")
+load("./caches.axl", "cache_key", "cache_root", "cached")
+load("./errors.axl", "CommandError", "UserError")
+load("./messages.axl", "begin")
+load("./paths.axl", "basename", "existing_path")
+load("./process.axl", "capture", "command_output", "progress_flag", "run")
+load("./remotes.axl", "with_retries")
+load("./sources.axl", "Source", "SourceType", "is_commit_id", "without_credentials")
+
+WorkingDir = record(
+    dir = str,
+    root = str,
+    base_commit = str,
+    branch = str,
+    sub_dir = str,
+)
+
+BRANCH_NAME = "edit-patches-branch"
+
+# Where tags are fetched to, apart from those created while editing.
+UPSTREAM_TAGS = "refs/upstream-tags/"
+
+# Settings which would otherwise make what is committed depend on who edits. Kept in the
+# configuration of the worktree, so that they also apply to the commands of the user.
+WORKTREE_CONFIG = {
+    # Can name a diff driver, which affects hunk headers, and convert line endings.
+    "core.attributesFile": "/dev/null",
+    "core.autocrlf": "false",
+    "core.eol": "lf",
+    "core.safecrlf": "false",
+}
+
+_ZIP_EXTENSIONS = [".zip", ".whl", ".jar", ".war", ".aar", ".nupkg"]
+
+def editing_dir(working_dir: WorkingDir) -> str:
+    return working_dir.dir + ("/" + working_dir.sub_dir if working_dir.sub_dir != "" else "")
+
+def find_commit(ctx: TaskContext, directory: str, ref: str) -> str | None:
+    """The commit which a tag, branch, commit or other ref of the cloned repository refers to."""
+    for name in [ref, "refs/remotes/origin/" + ref]:
+        result = command_output(ctx, "git", ["rev-parse", "--verify", "--quiet", name + "^{commit}"], directory)
+        if result.code == 0:
+            return result.stdout.strip()
+
+    # Commits of pull requests are not part of a clone.
+    if not is_commit_id(ref) and not ref.startswith("refs/"):
+        return None
+    error, _ = catch(
+        with_retries,
+        ctx,
+        "origin",
+        lambda: capture(ctx, "git", ["fetch", "--quiet", "origin", ref], directory),
+        ref = "HEAD" if is_commit_id(ref) else ref,
+        repository = ["-C", directory],
+        types = [CommandError],
+    )
+    return capture(ctx, "git", ["rev-parse", "FETCH_HEAD^{commit}"], directory) if error == None else None
+
+def is_partial(ctx: TaskContext, repository: list[str]) -> bool:
+    """Whether Git fetches the content of files as it is needed. Not every server supports this."""
+    return command_output(ctx, "git", repository + ["config", "--get", "remote.origin.promisor"]).stdout.strip() == "true"
+
+def _fetch_files(ctx: TaskContext, repo_cache: str, ref: str):
+    """Has the cache hold the files of a commit, so that these are only fetched once."""
+    repository = ["--git-dir=" + repo_cache]
+    commit = command_output(ctx, "git", repository + ["rev-parse", "--verify", "--quiet", ref + "^{commit}"])
+    if commit.code != 0 or not is_partial(ctx, repository):
+        return
+    empty = capture(ctx, "git", repository + ["hash-object", "-t", "tree", "/dev/null"])
+
+    # Comparing files is what has Git fetch all of them at once.
+    compare = ["diff", "--shortstat", empty, commit.stdout.strip()]
+    with_retries(ctx, "origin", lambda: capture(ctx, "git", repository + compare), repository = repository)
+
+def _prepare_git(ctx: TaskContext, source: Source, temp_dir: str) -> WorkingDir:
+    repo = source.location
+    ref = source.ref
+    repo_name = basename(repo).removesuffix(".git")
+    begin(ctx, "clone", "Fetching " + without_credentials(repo))
+
+    # History can be far larger than the files of one commit. Git warns if this has no effect.
+    partial = [] if ctx.std.fs.exists(repo) else ["--filter=blob:none"]
+    cloned = []
+
+    def clone_cache(path: str):
+        with_retries(ctx, repo, lambda: run(ctx, "git", ["clone", "--bare"] + partial + progress_flag(ctx) + [repo, path]))
+        cloned.append(True)
+
+    repo_cache = cached(
+        ctx,
+        cache_root(ctx) + "/git-cache/" + cache_key(repo) + "-" + repo_name + ".git",
+        clone_cache,
+    )
+    if not cloned:
+        with_retries(ctx, repo, lambda: run(ctx, "git", [
+            "--git-dir=" + repo_cache,
+            "fetch",
+        ] + progress_flag(ctx) + [
+            "--prune",
+            "--force",
+            "--tags",
+            "origin",
+            "+refs/heads/*:refs/heads/*",
+        ]))
+    _fetch_files(ctx, repo_cache, ref)
+
+    worktree = temp_dir + "/worktree"
+    with_retries(ctx, repo, lambda: run(ctx, "git", [
+        "clone",
+        # Of the default branch, which need not be what was asked for.
+        "--no-checkout",
+    ] + partial + progress_flag(ctx) + [
+        "--config=remote.origin.fetch=+refs/tags/*:" + UPSTREAM_TAGS + "*",
+    ] + ["--config=%s=%s" % setting for setting in WORKTREE_CONFIG.items()] + [
+        "--reference",
+        repo_cache,
+        repo,
+        worktree,
+    ]))
+    commit = find_commit(ctx, worktree, ref)
+    if commit == None:
+        fail(UserError("%s is not a tag, branch or commit of %s" % (ref, without_credentials(repo))))
+    with_retries(ctx, "origin", lambda: run(ctx, "git", ["checkout", "-b", BRANCH_NAME, commit], worktree), repository = ["-C", worktree])
+    if not ctx.std.fs.exists(worktree + "/" + source.sub_dir):
+        fail(UserError("Repository subdirectory does not exist: " + source.sub_dir))
+    return WorkingDir(
+        dir = worktree,
+        root = worktree,
+        base_commit = commit,
+        branch = BRANCH_NAME,
+        sub_dir = source.sub_dir,
+    )
+
+def _prepare_archive(ctx: TaskContext, source: Source, temp_dir: str) -> WorkingDir:
+    archive = cached_archive(ctx, source.location)
+    extracted = temp_dir + "/source"
+    ctx.std.fs.create_dir_all(extracted)
+
+    # The name need not tell the format, as is the case for the tarballs of many forges.
+    extractors = [("tar", ["-xf", archive, "-C", extracted]), ("unzip", ["-q", archive, "-d", extracted])]
+    if any([archive.endswith(extension) for extension in _ZIP_EXTENSIONS]):
+        extractors = extractors[1:]
+    errors = []
+    for program, argv in extractors:
+        result = command_output(ctx, program, argv)
+        if result.code == 0:
+            errors = []
+            break
+        errors.append(result.stderr.strip())
+    if errors:
+        fail(UserError("Unable to extract %s, which may not be a supported archive. Delete it to download it again.\n%s" % (
+            archive,
+            "\n".join(errors),
+        )))
+
+    root = extracted if source.sub_dir == "" else extracted + "/" + source.sub_dir
+    if not ctx.std.fs.exists(root):
+        fail(UserError("Archive subdirectory does not exist: " + source.sub_dir))
+
+    # Extractors do not write elsewhere, but leave symbolic links which may lead there.
+    if not (existing_path(ctx, root) + "/").startswith(existing_path(ctx, extracted) + "/"):
+        fail(UserError("Archive subdirectory leads outside of the archive: " + source.sub_dir))
+    if ctx.std.fs.exists(root + "/.git"):
+        if ctx.std.fs.metadata(root + "/.git").is_dir:
+            ctx.std.fs.remove_dir_all(root + "/.git")
+        else:
+            ctx.std.fs.remove_file(root + "/.git")
+    run(ctx, "git", ["-c", "init.defaultBranch=main", "init", "--quiet"], root)
+    for name, value in WORKTREE_CONFIG.items():
+        run(ctx, "git", ["config", name, value], root)
+    run(ctx, "git", ["add", "--all", "--force"], root)
+    commit_command = ctx.std.process.command("git").args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--quiet",
+        "--no-verify",
+        "--message=archive source",
+        "--no-gpg-sign",
+        "--cleanup=verbatim",
+    ]).current_dir(root)
+    for key, value in [
+        ("GIT_AUTHOR_NAME", "Fake Author"),
+        ("GIT_AUTHOR_EMAIL", "fake-author@example.com"),
+        ("GIT_AUTHOR_DATE", "2025-01-01T01:00:00 +0000"),
+        ("GIT_COMMITTER_NAME", "Fake Author"),
+        ("GIT_COMMITTER_EMAIL", "fake-author@example.com"),
+        ("GIT_COMMITTER_DATE", "2025-01-01T01:00:00 +0000"),
+    ]:
+        commit_command.env(key, value)
+    commit_status = commit_command.spawn().wait()
+    if not commit_status.success:
+        fail("Failed to create deterministic archive base commit.")
+    run(ctx, "git", ["checkout", "-b", BRANCH_NAME], root)
+    commit = capture(ctx, "git", ["rev-parse", "HEAD"], root)
+    return WorkingDir(
+        dir = root,
+        root = root,
+        base_commit = commit,
+        branch = BRANCH_NAME,
+        sub_dir = "",
+    )
+
+def prepare(ctx: TaskContext, source: Source, temp_dir: str) -> WorkingDir:
+    if source.type == SourceType("git"):
+        return _prepare_git(ctx, source, temp_dir)
+    return _prepare_archive(ctx, source, temp_dir)

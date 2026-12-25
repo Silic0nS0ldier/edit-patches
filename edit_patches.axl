@@ -1,0 +1,229 @@
+load("./lib/caches.axl", _clean = "clean")
+load("./lib/check.axl", "check_workspace")
+load("./lib/edit.axl", "edit_source")
+load("./lib/sessions.axl", "abort_session", "finish_session")
+load("./lib/sources.axl", "Source", "SourceType")
+load("./lib/upgrade.axl", "upgrade_patches")
+
+_MODES = """`--mode` decides how the patches are edited:
+
+  shell    in a subshell, exporting the patches when it exits with status 0.
+  start    in a worktree, which is prepared before returning. Complete it with
+           `edit-patches finish`, or discard it with `edit-patches abort`.
+  refresh  not at all. The patches are applied and exported again.
+  check    not at all. Reports whether a refresh would change anything.
+  auto     shell, or start when run by a coding agent or without a terminal, or check
+           in CI."""
+
+_UPGRADE_MODES = """Where the patches still apply, they are exported at once. `--mode` decides how to
+resolve conflicts:
+
+  shell    in a subshell, exporting the patches when it exits with status 0.
+  start    in a worktree, which is prepared before returning. Complete it with
+           `edit-patches finish`, or discard it with `edit-patches abort`.
+  refresh  not at all. Fails without changing anything.
+  auto     shell, or start when run by a coding agent or without a terminal, or refresh
+           in CI."""
+
+_common_args = {
+    "patch_dir": args.string(
+        required = True,
+        description = "Directory containing the patch set to edit.",
+    ),
+    "sub_dir": args.string(
+        default = "",
+        long = "sub-dir",
+        description = "Optional repository or archive subdirectory.",
+    ),
+    "mode": args.string(
+        default = "auto",
+        values = ["auto", "shell", "start", "refresh", "check"],
+        description = "How to edit the patches, as described above.",
+    ),
+    "patch": args.string_list(
+        description = "Name of a file in the patch directory which is part of the patch set, if not all are. A name which does not exist yet is given to a new patch.",
+    ),
+    "move_to": args.string(
+        default = "",
+        long = "move-to",
+        description = "Directory to move the patch set to, for instance when it is named after a version.",
+    ),
+    "upgrade_to": args.string(
+        default = "",
+        long = "upgrade-to",
+        description = "Version to move the patch set to, from the one of --ref or --url. As with `edit-patches upgrade`, but without relying on edit instructions.",
+    ),
+    "old_version": args.string(
+        default = "",
+        long = "old-version",
+        description = "Version to upgrade from, if it cannot be inferred.",
+    ),
+    "rule": args.string_list(
+        description = "Name of a repository rule or module override whose patch list to update. Defaults to those which already reference the patch directory.",
+    ),
+    "bazel_file": args.string_list(
+        long = "bazel-file",
+        description = "Additional file with patch lists to update, if it is not reachable from the module or workspace file.",
+    ),
+    "update_patch_lists": args.boolean(
+        default = True,
+        description = "Update the patch lists in Bazel files.",
+    ),
+    "instructions": args.boolean(
+        default = True,
+        description = "Maintain a comment above updated patch lists with the command to edit them.",
+    ),
+}
+
+edit_patches = task_group(
+    description = "Edit, check and upgrade sets of patches",
+    category = "code",
+)
+
+git = task(
+    group = ["edit-patches"],
+    implementation = lambda ctx: edit_source(ctx, Source(
+        type = SourceType("git"),
+        location = ctx.args.repo,
+        ref = ctx.args.ref,
+        sub_dir = ctx.args.sub_dir,
+    )),
+    summary = "Edit a Git repository's patch set.",
+    description = "Edit a Git repository's patch set.\n\n" + _MODES,
+    display = "terminal",
+    args = _common_args | {
+        "repo": args.string(
+            required = True,
+            description = "Git repository URL.",
+        ),
+        "ref": args.string(
+            required = True,
+            description = "Tag, branch, or commit on which the patch set is based.",
+        ),
+    },
+)
+
+archive = task(
+    group = ["edit-patches"],
+    implementation = lambda ctx: edit_source(ctx, Source(
+        type = SourceType("archive"),
+        location = ctx.args.url,
+        ref = "",
+        sub_dir = ctx.args.sub_dir,
+    )),
+    summary = "Edit a patch set for a source archive.",
+    description = "Edit a patch set for a source archive.\n\n" + _MODES,
+    display = "terminal",
+    args = _common_args | {
+        "url": args.string(
+            required = True,
+            description = "URL of a tar or zip archive.",
+        ),
+    },
+)
+
+_session_args = {
+    "session": args.string(
+        required = True,
+        description = "Session directory reported by --mode=start.",
+    ),
+}
+
+finish = task(
+    group = ["edit-patches"],
+    implementation = finish_session,
+    summary = "Export the patches edited in a session started with --mode=start.",
+    args = _session_args,
+)
+
+abort = task(
+    group = ["edit-patches"],
+    implementation = abort_session,
+    summary = "Discard a session started with --mode=start.",
+    console_template_preset = "answer",
+    args = _session_args,
+)
+
+upgrade = task(
+    group = ["edit-patches"],
+    implementation = upgrade_patches,
+    summary = "Move a patch set with edit instructions, and the rule it is for, to another version.",
+    description = "Move a patch set with edit instructions, and the rule it is for, to another version.\n\n" + _UPGRADE_MODES,
+    display = "terminal",
+    args = {
+        "patch_dir": args.string(
+            required = True,
+            description = "Directory containing the patch set to upgrade.",
+        ),
+        "version": args.string(
+            required = True,
+            description = "Version to upgrade to, as it appears in tags, URLs and directory names.",
+        ),
+        "old_version": args.string(
+            default = "",
+            long = "old-version",
+            description = "Version to upgrade from, if it cannot be inferred.",
+        ),
+        "patch": args.string_list(
+            description = "The --patch options in the edit instructions, if the directory holds several patch sets.",
+        ),
+        "mode": args.string(
+            default = "auto",
+            values = ["auto", "shell", "start", "refresh"],
+            description = "How to resolve conflicts, as described above.",
+        ),
+        "bazel_file": args.string_list(
+            long = "bazel-file",
+            description = "Additional file with patch lists, if it is not reachable from the module or workspace file.",
+        ),
+    },
+)
+
+check = task(
+    group = ["edit-patches"],
+    implementation = check_workspace,
+    summary = "Check that the patch sets with edit instructions in this workspace are fresh.",
+    args = {
+        "fix": args.boolean(
+            default = False,
+            description = "Upgrade or refresh those which are not, except where this takes resolving conflicts.",
+        ),
+        "patch_dir": args.string_list(
+            description = "Only check the given patch directories.",
+        ),
+        "bazel_file": args.string_list(
+            long = "bazel-file",
+            description = "Additional file with patch lists to check, if it is not reachable from the module or workspace file.",
+        ),
+        "strict": args.boolean(
+            default = False,
+            description = "Also fail for patch lists without edit instructions, which cannot be checked.",
+        ),
+        "output": args.string(
+            default = "text",
+            values = ["text", "json"],
+            description = "How to print the results, which go to stdout.",
+        ),
+    },
+)
+
+clean = task(
+    group = ["edit-patches"],
+    implementation = _clean,
+    summary = "Remove what was downloaded for editing and checking patches.",
+    console_template_preset = "answer",
+    args = {
+        "max_age_days": args.uint(
+            default = 30,
+            description = "Keep what was downloaded or updated in this many days. 0 removes everything.",
+        ),
+        "sessions": args.boolean(
+            default = False,
+            description = "Also discard sessions, along with the changes in them, which were not worked on for as long.",
+        ),
+        "dry_run": args.boolean(
+            default = False,
+            description = "Only print what would be removed.",
+        ),
+    },
+)

@@ -1,0 +1,151 @@
+"""Tells whether exporting a patch set again would change it."""
+
+load("@std//hash.axl", "sha256")
+load("./applying.axl", "am_command")
+load("./archives.axl", "ALGORITHMS", "archive_digest", "cached_archive", "integrity")
+load("./caches.axl", "cache_root")
+load("./commits.axl", "is_tag")
+load("./export.axl", "EXPORT_CONFIG", "EXPORT_FLAGS", "export_range", "name_patches")
+load("./messages.axl", "begin")
+load("./partial_clones.axl", "check_repository", "prepare_sparse", "resolve_commit")
+load("./patches.axl", "PatchDir", "match_renames", "read_patches", "same_patch", "stage_patch_set")
+load("./paths.axl", "temporary_dir")
+load("./process.axl", "command_output")
+load("./sources.axl", "Source", "SourceType", "at_ref")
+load("./working_dir.axl", "WORKTREE_CONFIG", "WorkingDir", "prepare")
+
+# To be increased when patches which were found to be fresh before may no longer be.
+_VERIFIED_FORMAT = 1
+
+# How to deal with a problem depends on its kind.
+ProblemKind = enum("drift", "conflict", "checksum")
+
+Problem = record(
+    kind = ProblemKind,
+    message = str,
+)
+
+Freshness = record(
+    problems = field(list[Problem], default = []),
+    # What exporting the patches again would change.
+    diff = field(str, default = ""),
+)
+
+def drift(message: str) -> Problem:
+    return Problem(kind = ProblemKind("drift"), message = message)
+
+def _verified_marker(ctx: TaskContext, source: Source, patches: dict[str, str], checksums: list[str] = []) -> str:
+    """The file whose existence records that the patches are fresh for an immutable source."""
+    digest = sha256()
+    digest.update(json.encode([
+        _VERIFIED_FORMAT,
+        command_output(ctx, "git", ["--version"]).stdout,
+        EXPORT_CONFIG,
+        EXPORT_FLAGS,
+        WORKTREE_CONFIG,
+        source.type.value,
+        source.location,
+        source.ref,
+        source.sub_dir,
+        sorted(patches.items()),
+        sorted(checksums),
+    ]))
+    return cache_root(ctx) + "/verified/" + digest.hexdigest()
+
+def _record_verified(ctx: TaskContext, source: Source, patches: dict[str, str], checksums: list[str] = []):
+    ctx.std.fs.create_dir_all(cache_root(ctx) + "/verified")
+    ctx.std.fs.write(_verified_marker(ctx, source, patches, checksums), "")
+
+def _checksum_problems(ctx: TaskContext, url: str, checksums: list[str]) -> list[Problem]:
+    problems = []
+    for expected in checksums:
+        algorithm, separator, _ = expected.partition(":" if expected.startswith("sha256:") else "-")
+        if algorithm not in ALGORITHMS:
+            continue
+        digest = archive_digest(ctx, url, algorithm)
+        actual = "sha256:" + digest if separator == ":" else integrity(algorithm, digest)
+        if actual != expected:
+            problems.append(Problem(
+                kind = ProblemKind("checksum"),
+                message = "the archive does not match the checksum of the rule: expected %s, but %s has %s" % (
+                    expected,
+                    cached_archive(ctx, url),
+                    actual,
+                ),
+            ))
+    return problems
+
+def check_patches(ctx: TaskContext, source: Source, patch_dir: PatchDir, checksums: list[str] = []) -> Freshness:
+    """Finds problems which would make the next edit of the patch set change more than intended.
+
+    In order of preference this takes no network requests, those for the affected files
+    of a single commit, or a complete clone where the server supports nothing less.
+    """
+    patches = read_patches(ctx, patch_dir.path, patch_dir.only)
+    if not (patches or checksums) or ctx.std.fs.exists(_verified_marker(ctx, source, patches, checksums)):
+        return Freshness()
+    problems = _checksum_problems(ctx, source.location, checksums)
+    if problems:
+        return Freshness(problems = problems)
+    if not patches:
+        _record_verified(ctx, source, patches, checksums)
+        return Freshness()
+    begin(ctx, "check", "Checking " + patch_dir.path)
+    temp_dir = temporary_dir(ctx, "edit-patches-")
+    working_dir = None
+    immutable = source.type == SourceType("archive")
+    if source.type == SourceType("git"):
+        git_dir = check_repository(ctx, source.location)
+        commit, immutable = resolve_commit(ctx, git_dir, source.ref)
+        if commit != None:
+            if ctx.std.fs.exists(_verified_marker(ctx, at_ref(source, commit), patches)):
+                return Freshness()
+            working_dir = prepare_sparse(ctx, source, git_dir, commit, patches, temp_dir)
+    if working_dir == None:
+        working_dir = prepare(ctx, source, temp_dir)
+        if source.type == SourceType("git"):
+            immutable = source.ref == working_dir.base_commit or is_tag(ctx, working_dir.dir, source.ref)
+
+    result = _compare_patches(ctx, working_dir, patch_dir)
+    if not result.problems:
+        if immutable:
+            _record_verified(ctx, source, patches, checksums)
+        if source.type == SourceType("git"):
+            _record_verified(ctx, at_ref(source, working_dir.base_commit), patches)
+    return result
+
+def _compare_patches(ctx: TaskContext, working_dir: WorkingDir, patch_dir: PatchDir) -> Freshness:
+    patch_set = stage_patch_set(ctx, patch_dir, attribute = False)
+    result = am_command(ctx, working_dir, patch_set.staged_files).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not result.status.success:
+        # Hints are about continuing, which is not possible here.
+        output = (result.stdout + result.stderr).splitlines()
+        print("\n".join([line for line in output if not line.startswith("hint: ")]))
+        failed = [line for line in result.stdout.split("\n") if line.startswith("Patch failed at ")]
+        message = "patches do not apply" + (": " + failed[0] if failed else "")
+        return Freshness(problems = [Problem(kind = ProblemKind("conflict"), message = message)])
+
+    export_dir = export_range(ctx, working_dir, working_dir.base_commit)
+    exported = read_patches(ctx, export_dir)
+    problems = []
+    diff = ""
+    names = name_patches(patch_dir.only, None, patch_set.staged, exported)
+    for old, new in match_renames(patch_set.staged, exported).items():
+        if old != names[new]:
+            problems.append("%s would be renamed to %s" % (old, names[new]))
+        if not patch_set.original[old].startswith("From "):
+            problems.append(old + " is not in the format Git exports")
+        elif not same_patch(patch_set.original[old], exported[new]):
+            problems.append(old + " has drifted from its source")
+            diff += command_output(ctx, "git", [
+                "--no-pager",
+                "diff",
+                "--no-color",
+                "--no-index",
+                "--",
+                patch_dir.path + "/" + old,
+                export_dir + "/" + new,
+            ]).stdout
+    if len(exported) != len(patch_set.original):
+        problems.append("%d patches would be exported as %d" % (len(patch_set.original), len(exported)))
+    return Freshness(problems = [drift(problem) for problem in problems], diff = diff)

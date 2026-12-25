@@ -1,0 +1,31 @@
+"""Downloads archives and computes their checksums."""
+
+load("@std//base64.axl", "base64")
+load("@std//hash.axl", "sha256", "sha384", "sha512")
+load("./caches.axl", "cache_key", "cache_root", "cached")
+load("./messages.axl", "begin")
+load("./paths.axl", "basename")
+load("./process.axl", "run")
+
+ALGORITHMS = {"sha256": sha256, "sha384": sha384, "sha512": sha512}
+
+def cached_archive(ctx: TaskContext, url: str) -> str:
+    """Downloads an archive, unless it was before."""
+    name = basename(url.split("#", 1)[0].split("?", 1)[0]) or "archive"
+
+    def download(path: str):
+        begin(ctx, "download", "Downloading " + name)
+        quiet = [] if ctx.std.io.stderr.is_tty else ["--silent", "--show-error"]
+        run(ctx, "curl", ["--fail", "--location", "--retry", "3", "--retry-all-errors"] + quiet + [url, "--output", path])
+
+    return cached(ctx, "/".join([cache_root(ctx), "archive-cache", cache_key(url), name]), download)
+
+def archive_digest(ctx: TaskContext, url: str, algorithm: str = "sha256") -> str:
+    """The digest of an archive, in hexadecimal."""
+    digest = ALGORITHMS[algorithm]()
+    digest.update(ctx.std.fs.open(cached_archive(ctx, url)).read())
+    return digest.hexdigest()
+
+def integrity(algorithm: str, digest: str) -> str:
+    """The subresource integrity form of a hexadecimal digest."""
+    return algorithm + "-" + base64.encode(bytes([int(digest[i:i + 2], 16) for i in range(0, len(digest), 2)]))

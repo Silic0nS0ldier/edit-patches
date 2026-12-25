@@ -1,0 +1,344 @@
+"""Checks and reports on patch sets and the lists which reference them."""
+
+load("./bazel_files.axl", "BazelFile", "PatchList", "load_files", "with_package")
+load("./errors.axl", "EXIT_CONFLICT", "UserError")
+load("./export.axl", "Edit", "ListOptions", "upgrade_edit")
+load("./freshness.axl", "Problem", "ProblemKind", "check_patches", "drift")
+load("./instructions.axl", "edit_command", "instructions_files", "instructions_patch_dir", "instructions_source", "patch_dir_argument", "program_name", "upgrade_command")
+load("./labels.axl", "find_workspace_root", "resolve_label")
+load("./partial_clones.axl", "same_commit")
+load("./patch_lists.axl", "list_checksums", "list_remote", "list_sources", "list_version", "lists_for", "managed_names", "missing_references")
+load("./patches.axl", "PatchDir", "patch_files")
+load("./paths.axl", "basename", "existing_path", "new_directory")
+load("./refreshing.axl", "ConflictError", "refresh_patches")
+load("./sources.axl", "Source", "SourceType", "at_location", "at_ref", "at_version", "infer_old_version", "same_repository", "validate_source", "without_credentials")
+load("./starlark.axl", "call_names")
+load("./versions.axl", "VersionBump", "base_version", "named_version")
+
+_Status = enum("fresh", "fixed", "stale", "conflict", "skipped", "error")
+
+# Roles for the lines of a diff, and what they look like unless a theme sets them.
+_DIFF_STYLES = {
+    "+": ("edit-patches.added", "@success"),
+    "-": ("edit-patches.removed", "@error"),
+    "@": ("edit-patches.hunk", "@muted"),
+}
+
+# How to have a patch set which is not fresh become so.
+Fix = record(
+    edit = Edit,
+    # What the patches are for.
+    previous = Source,
+    # Does the same, apart from the mode.
+    command = str,
+)
+
+Report = record(
+    status = _Status,
+    # What was checked: the patch lists of a patch set, or its directory.
+    name = str,
+    lists = field(list[PatchList], default = []),
+    patch_dir = field(str, default = ""),
+    problems = field(list[str], default = []),
+    advice = field(str, default = ""),
+    # The command which the advice is to run, if any.
+    command = field(str, default = ""),
+    diff = field(str, default = ""),
+    fix = field(Fix | None, default = None),
+)
+
+def _rule_name(patch_list: PatchList) -> str | None:
+    return (call_names(patch_list.call) or [None])[0]
+
+def _describe_lists(patch_lists: list[PatchList]) -> str:
+    return ", ".join([
+        "%s (%s)" % (_rule_name(patch_list), patch_list.location) if _rule_name(patch_list) != None else patch_list.location
+        for patch_list in patch_lists
+    ])
+
+def _check_lists(ctx: TaskContext, root: str, files: list[BazelFile], patch_dir: PatchDir, rules: list[str]) -> list[Problem]:
+    names = [basename(path) for path in patch_files(ctx, patch_dir.path, patch_dir.only)]
+    files = with_package(ctx, root, files, patch_dir.path)
+    return [drift(message) for message in [
+        "%s does not list the patches in %s in order" % (patch_list.location, patch_dir_argument(ctx, patch_dir.path))
+        for patch_list in lists_for(ctx, root, files, patch_dir, rules)
+        if managed_names(ctx, root, patch_list, patch_dir) != names
+    ] + missing_references(ctx, root, files, patch_dir)]
+
+def _evaluate(ctx: TaskContext, name: str, patch_dir: PatchDir, problems: list[Problem], diff: str, command: str, upgrade: str = "", lists: list[PatchList] = [], fix: Fix | None = None) -> Report:
+    advice = ""
+    kinds = [problem.kind for problem in problems]
+    if ProblemKind("checksum") in kinds:
+        advice, command, fix = "Correct the rule, or delete the archive if it is damaged.", "", None
+    elif upgrade != "":
+        advice, command = "Upgrade with", upgrade
+    elif ProblemKind("conflict") in kinds:
+        advice = "Resolve the conflicts with"
+    elif problems:
+        advice, command = "Refresh with", command + " --mode=refresh"
+    else:
+        command = ""
+    return Report(
+        status = _Status("stale" if problems else "fresh"),
+        name = name,
+        lists = lists,
+        patch_dir = patch_dir_argument(ctx, patch_dir.path),
+        problems = [problem.message for problem in problems],
+        advice = advice,
+        command = program_name(ctx) + " " + command if command != "" else "",
+        diff = diff,
+        fix = fix if problems else None,
+    )
+
+def _advice(report: Report) -> str:
+    return report.advice + (": " + report.command if report.command != "" else "")
+
+def _print_report(ctx: TaskContext, report: Report):
+    theme = ctx.std.theme
+    role, mark = {
+        "fresh": ("verdict.success", theme.mark("passed")),
+        "fixed": ("verdict.success", theme.mark("passed")),
+        "skipped": ("muted", "-"),
+    }.get(report.status.value, ("verdict.failure", theme.mark("failed")))
+    label = theme.paint(role, "%s %s" % (mark, report.status.value.upper()), stream = "stdout")
+    if report.status == _Status("skipped"):
+        lines = [label + " " + report.name + " has " + ", ".join(report.problems)]
+    else:
+        lines = [label + " " + report.name] + ["  - " + problem for problem in report.problems]
+    if report.advice != "":
+        lines.append("  " + _advice(report))
+    for line in report.diff.splitlines():
+        style = _DIFF_STYLES.get(line[:1])
+        lines.append(theme.paint(style[0], line, stream = "stdout", default = style[1]) if style != None else line)
+    ctx.std.io.stdout.write("\n".join(lines) + "\n")
+
+def _annotate(ctx: TaskContext, report: Report):
+    """Points out problems in the files of a pull request, when running in GitHub Actions."""
+    for patch_list in report.lists:
+        ctx.console.github_annotation(
+            "error",
+            "\n".join(report.problems + ([_advice(report)] if report.advice != "" else [])),
+            file = patch_list.path,
+            line = patch_list.line,
+        )
+
+def check_source(ctx: TaskContext, source: Source, patch_dir: PatchDir, options: ListOptions) -> int:
+    """Checks and reports on a single patch set, returning the exit code."""
+    freshness = check_patches(ctx, source, patch_dir)
+    problems = freshness.problems
+    root = find_workspace_root(ctx, patch_dir.path)
+    files = []
+    if options.update and root != None:
+        files = [file.removeprefix(root + "/") for file in options.files]
+        problems = problems + _check_lists(ctx, root, load_files(ctx, root, options.rules, options.files), patch_dir, options.rules)
+    command = edit_command(ctx, source, patch_dir, options.rules, files)
+    _print_report(ctx, _evaluate(ctx, patch_dir.path, patch_dir, problems, freshness.diff, command))
+    return 1 if problems else 0
+
+def _check_documented(ctx: TaskContext, root: str, files: list[BazelFile], patch_lists: list[PatchList]) -> Report:
+    """Checks a patch set using the instructions its patch lists share.
+
+    What the rules fetch takes precedence, as versions tend to be bumped without
+    updating the instructions.
+    """
+    instructions = patch_lists[0].instructions
+    source = instructions_source(instructions)
+    path = instructions_patch_dir(ctx, root, instructions)
+
+    # Git does not keep directories without files, as is left once every patch was removed.
+    if path == None or not ctx.std.fs.exists(path) and any([
+        resolve_label(ctx, root, patch_list.origin, element.value) != None
+        for patch_list in patch_lists
+        for element in patch_list.body.elements
+    ]):
+        fail(UserError("patch directory does not exist: " + instructions.options["patch-dir"][-1]))
+    patch_dir = PatchDir(path = path, only = instructions.options.get("patch", []))
+    rules = instructions.options.get("rule", [])
+    problems = []
+    upgrade = ""
+
+    # Registry modules are only known by version, which is worth comparing if the patch
+    # directory is named after the one it is for.
+    version = base_version(list_version(files, patch_lists[0]))
+    old_version = infer_old_version(source, [named_version(basename(path))], version) if version != "" else None
+
+    # A patch set may be shared by several rules, of which one is enough to edit it.
+    remote = ""
+    relevant = patch_lists
+    if instructions.kind == "git":
+        relevant = [
+            patch_list
+            for patch_list in patch_lists
+            if list_remote(patch_list) == "" or same_repository(list_remote(patch_list), source.location)
+        ]
+        if not relevant:
+            relevant = patch_lists[:1]
+            remote = list_remote(relevant[0])
+    fetched = [list_sources(patch_list, instructions.kind) for patch_list in relevant]
+    documented = source
+    previous = source
+    bump = None
+    if old_version != None:
+        problems.append(drift("the patches are for version %s, but %s is used" % (old_version, version)))
+        bump = VersionBump(old = old_version, new = version)
+        documented = at_version(source, bump)
+        source = documented
+        upgrade = upgrade_command(ctx, patch_dir, version, instructions.options.get("bazel-file", []))
+    elif instructions.kind == "archive":
+        if all(fetched) and not any([source.location in values for values in fetched]):
+            source = at_location(source, fetched[0][0])
+            problems.append(drift("the instructions use %s, but the rule fetches %s" % (documented.location, source.location)))
+    elif all(fetched) and not any([source.ref in values for values in fetched]):
+        source = at_ref(source, fetched[0][0])
+    if remote != "":
+        source = at_location(source, remote)
+    validate_source(source)
+    if source.type == SourceType("git") and source != documented:
+        validate_source(documented)
+
+        # Mirrors, and other names for a commit, are as good as what the rule has.
+        if not same_commit(ctx, documented, source):
+            if source.ref != documented.ref:
+                problems.append(drift("the instructions use %s, but the rule fetches %s" % (documented.ref, source.ref)))
+            if remote != "":
+                problems.append(drift("the instructions use %s, but the rule fetches from %s" % (
+                    without_credentials(documented.location),
+                    without_credentials(remote),
+                )))
+    checksums = {
+        checksum: True
+        for patch_list in patch_lists
+        if source.type == SourceType("archive") and source.location in list_sources(patch_list, "archive")
+        for checksum in list_checksums(patch_list)
+    }
+    freshness = check_patches(ctx, source, patch_dir, list(checksums.keys()))
+    problems += freshness.problems
+    problems += _check_lists(ctx, root, files, patch_dir, rules)
+    command = edit_command(ctx, source, patch_dir, rules, instructions.options.get("bazel-file", []))
+    options = ListOptions(
+        update = True,
+        instructions = True,
+        rules = rules,
+        files = instructions_files(ctx, root, instructions),
+    )
+    edit = upgrade_edit(ctx, previous, patch_dir, bump, options) if bump != None else Edit(
+        source = source,
+        patch_dir = patch_dir,
+        target = path,
+        bump = None,
+        options = options,
+    )
+    fix = Fix(edit = edit, previous = previous, command = upgrade or command)
+    return _evaluate(ctx, _describe_lists(patch_lists), patch_dir, problems, freshness.diff, command, upgrade, patch_lists, fix)
+
+def _check_or_explain(ctx: TaskContext, root: str, files: list[BazelFile], patch_lists: list[PatchList]) -> Report:
+    """Checks a patch set, so that others still are if that is not possible."""
+    error, report = catch(_check_documented, ctx, root, files, patch_lists, types = [UserError, std.io.Error])
+    if error == None:
+        return report
+    return Report(
+        status = _Status("error"),
+        name = _describe_lists(patch_lists),
+        lists = patch_lists,
+        problems = [error.message],
+    )
+
+def _apply_fix(ctx: TaskContext, report: Report) -> Report:
+    """Upgrades or refreshes a patch set, and reports on how that went."""
+    fix = report.fix
+    error, _ = catch(refresh_patches, ctx, fix.edit, fix.previous, types = [UserError, std.io.Error])
+    if error == None:
+        return Report(
+            status = _Status("fixed"),
+            name = report.name,
+            lists = report.lists,
+            patch_dir = patch_dir_argument(ctx, fix.edit.target),
+            problems = report.problems,
+        )
+    conflict = isinstance(error, ConflictError)
+    return Report(
+        status = _Status("conflict" if conflict else "error"),
+        name = report.name,
+        lists = report.lists,
+        patch_dir = report.patch_dir,
+        problems = report.problems + [error.message],
+        advice = "Resolve the conflicts with" if conflict else report.advice,
+        command = "%s %s --mode=start" % (program_name(ctx), fix.command) if conflict else report.command,
+        diff = report.diff,
+    )
+
+def check_workspace(ctx: TaskContext) -> int | TaskConclusion:
+    """Implements `edit-patches check`."""
+    ctx.std.env.set_var("GIT_TERMINAL_PROMPT", "0")
+    root = find_workspace_root(ctx, existing_path(ctx, ctx.std.env.current_dir()))
+    if root == None:
+        ctx.std.process.exit(1, "Not inside a Bazel workspace.")
+    only = [new_directory(ctx, path) for path in ctx.args.patch_dir]
+    files = load_files(ctx, root, ["bazel_dep("], [existing_path(ctx, path) for path in ctx.args.bazel_file])
+
+    documented = {}
+    undocumented = []
+    for file in files:
+        for patch_list in file.lists:
+            if patch_list.instructions != None:
+                if not only or instructions_patch_dir(ctx, root, patch_list.instructions) in only:
+                    key = json.encode([patch_list.instructions.kind, patch_list.instructions.options])
+                    documented.setdefault(key, []).append(patch_list)
+            elif patch_list.body.elements and not only:
+                undocumented.append(patch_list)
+
+    failing = ["stale", "conflict", "error"] + (["skipped"] if ctx.args.strict else [])
+    as_text = ctx.args.output == "text"
+    reports = []
+
+    def report(result: Report):
+        reports.append(result)
+        if as_text:
+            _print_report(ctx, result)
+        if result.status.value in failing:
+            _annotate(ctx, result)
+
+    for patch_lists in documented.values():
+        result = _check_or_explain(ctx, root, files, patch_lists)
+        if ctx.args.fix and result.fix != None:
+            result = _apply_fix(ctx, result)
+        report(result)
+    for patch_list in undocumented:
+        report(Report(
+            status = _Status("skipped"),
+            name = _describe_lists([patch_list]),
+            lists = [patch_list],
+            problems = ["no edit instructions"],
+        ))
+    for path in only:
+        if not any([
+            instructions_patch_dir(ctx, root, patch_lists[0].instructions) == path
+            for patch_lists in documented.values()
+        ]):
+            report(Report(
+                status = _Status("error"),
+                name = patch_dir_argument(ctx, path),
+                patch_dir = patch_dir_argument(ctx, path),
+                problems = ["no edit instructions refer to it"],
+            ))
+
+    failed = len([result for result in reports if result.status.value in failing])
+    if not as_text:
+        ctx.std.io.stdout.write(json.encode({
+            "ok": failed == 0,
+            "patch_sets": [{
+                "status": result.status.value,
+                "names": [_rule_name(patch_list) for patch_list in result.lists],
+                "locations": [patch_list.location for patch_list in result.lists],
+                "patch_dir": result.patch_dir or None,
+                "problems": result.problems,
+                "command": result.command or None,
+                "diff": result.diff or None,
+            } for result in reports],
+        }, indent = 2) + "\n")
+    elif not documented and not only:
+        ctx.std.io.stdout.write("No patch lists with edit instructions found.\n")
+    if failed:
+        conflicts = any([result.status == _Status("conflict") for result in reports])
+        return TaskConclusion(exit_code = EXIT_CONFLICT if conflicts else 1, text = "%d of %d need attention" % (failed, len(reports)))
+    return 0

@@ -1,0 +1,168 @@
+"""Loads the Bazel files which may hold patch lists."""
+
+load("./instructions.axl", "Instructions", "parse_instructions")
+load("./labels.axl", "BUILD_FILES", "Origin", "find_package_dir", "resolve_label")
+load("./messages.axl", "warn")
+load("./paths.axl", "is_file")
+load("./starlark.axl", "Call", "Comment", "ListBody", "Token", "comments_above", "is_symbol", "literals", "parse_calls", "parse_elements", "string_end", "tokenize")
+
+_ENTRY_POINTS = ["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE", "WORKSPACE.bzlmod"]
+_MAX_LOAD_DEPTH = 1000
+
+PatchList = record(
+    path = str,
+    line = int,
+    origin = Origin,
+    # The path within the workspace and the line.
+    location = str,
+    attribute = str,
+    start = int,
+    starts_line = bool,
+    open = Token,
+    close = Token,
+    body = ListBody,
+    call = Call | None,
+    callee = str,
+    # The comment which holds the instructions.
+    command = Comment | None,
+    instructions = Instructions | None,
+)
+
+BazelFile = record(
+    path = str,
+    origin = Origin,
+    # Large enough for checking what they hold to be wasteful.
+    chars = list,
+    tokens = list,
+    calls = dict,
+    lists = list[PatchList],
+)
+
+def parse_file(root: str, path: str, text: str, own_names: list[str]) -> BazelFile:
+    """Finds the patch lists and calls in a Starlark file."""
+    origin = Origin(path = path, own_names = own_names)
+    chars = list(text.elems())
+    tokens, comments, closers = tokenize(chars)
+    calls = parse_calls(tokens, closers)
+    lists = []
+    for index, token in enumerate(tokens):
+        if token.kind != "name" or not token.text.lower().endswith("patches"):
+            continue
+        open = index + 2
+        if not is_symbol(tokens, index + 1, "=") or not is_symbol(tokens, open, "[") or open not in closers:
+            continue
+        command = None
+        instructions = None
+        if token.first:
+            for comment in comments_above(comments, token.line):
+                parsed = parse_instructions(comment.text)
+                if parsed != None:
+                    command, instructions = comment, parsed
+                    break
+        lists.append(PatchList(
+            path = path,
+            line = token.line,
+            origin = origin,
+            attribute = token.text,
+            location = "%s:%d" % (path.removeprefix(root + "/"), token.line),
+            start = token.start,
+            starts_line = token.first,
+            open = tokens[open],
+            close = tokens[closers[open]],
+            body = parse_elements(chars, tokens, comments, open, closers[open]),
+            call = calls.get(token.parent),
+            callee = tokens[calls[token.parent].callee].text if token.parent in calls else "",
+            command = command,
+            instructions = instructions,
+        ))
+    return BazelFile(path = path, origin = origin, chars = chars, tokens = tokens, calls = calls, lists = lists)
+
+def _own_names(ctx: TaskContext, root: str, paths: list[str]) -> list[str]:
+    """The names by which the workspace may refer to itself."""
+    names = []
+    for path in paths:
+        file = parse_file(root, path, ctx.std.fs.read_to_string(path), [])
+        for call in file.calls.values():
+            if file.tokens[call.callee].text in ["module", "workspace"]:
+                names += literals(call, "name") + literals(call, "repo_name")
+    return names
+
+def _line_strings(line: str) -> list[str]:
+    """The single-line string literals on a line, stopping at a comment."""
+    chars = list(line.elems())
+    strings = []
+    skip = 0
+    for i in range(len(chars)):
+        if i < skip:
+            continue
+        c = chars[i]
+        if c == "#":
+            break
+        if c in "\"'":
+            end = string_end(chars, i)
+            width = 3 if chars[i:i + 3] == [c, c, c] and end - i >= 6 else 1
+            strings.append("".join(chars[i + width:end - width]))
+            skip = end
+    return strings
+
+def referenced_files(ctx: TaskContext, root: str, path: str, text: str, own_names: list[str]) -> list[str]:
+    """The Starlark files a file loads or includes from the main repository.
+
+    Every string which looks like such a label counts. Being this lenient avoids
+    parsing files which have no patch lists.
+    """
+    origin = Origin(path = path, own_names = own_names)
+    found = []
+    for line in text.splitlines():
+        if ".bzl" not in line and "MODULE.bazel" not in line:
+            continue
+        for value in _line_strings(line):
+            if value.endswith(".bzl") or value.endswith("MODULE.bazel"):
+                resolved = resolve_label(ctx, root, origin, value)
+                if resolved != None:
+                    found.append(resolved)
+    return found
+
+def load_files(ctx: TaskContext, root: str, rules: list[str] = [], extra: list[str] = []) -> list[BazelFile]:
+    """Parses the files which may define external repositories, and those in `extra`.
+
+    Repository rules can only be instantiated from the module and workspace files, and
+    the files these include or load. Following those keeps the cost independent of the
+    size of the repository, which is never searched.
+    """
+    pending = [root + "/" + name for name in _ENTRY_POINTS if is_file(ctx, root + "/" + name)]
+    own_names = _own_names(ctx, root, pending)
+    seen = {path: True for path in pending}
+    files = []
+    for _ in range(_MAX_LOAD_DEPTH):
+        level, pending = pending, []
+        for path in level:
+            error, text = catch(ctx.std.fs.read_to_string, path, types = [std.io.Error])
+            if error != None:
+                warn(ctx, "ignoring any patch lists in %s, which cannot be read: %s" % (path.removeprefix(root + "/"), error.message))
+                continue
+            if "patches" in text.lower() or ".patch" in text or any([rule in text for rule in rules]):
+                files.append(parse_file(root, path, text, own_names))
+            for referenced in referenced_files(ctx, root, path, text, own_names):
+                if referenced not in seen:
+                    seen[referenced] = True
+                    if is_file(ctx, referenced):
+                        pending.append(referenced)
+        if not pending:
+            break
+    for path in extra:
+        if path not in seen:
+            files.append(parse_file(root, path, ctx.std.fs.read_to_string(path), own_names))
+    return files
+
+def with_package(ctx: TaskContext, root: str, files: list[BazelFile], patch_dir: str) -> list[BazelFile]:
+    """Adds the BUILD file of the package holding `patch_dir`, which may export patches."""
+    package_dir = find_package_dir(ctx, root, patch_dir)
+    loaded = [file.path for file in files]
+    own_names = files[0].origin.own_names if files else []
+    paths = [package_dir + "/" + name for name in BUILD_FILES]
+    return files + [
+        parse_file(root, path, ctx.std.fs.read_to_string(path), own_names)
+        for path in paths
+        if path not in loaded and is_file(ctx, path)
+    ]

@@ -1,0 +1,12 @@
+"""Failures which are expected, and so are reported without a traceback."""
+
+EXIT_USAGE = 2
+EXIT_CONFLICT = 3
+
+UserError = error.type(traceback = False)
+
+# An argument is invalid, wherever it came from.
+UsageError = UserError.type()
+
+# A program failed, after having printed why.
+CommandError = UserError.type()

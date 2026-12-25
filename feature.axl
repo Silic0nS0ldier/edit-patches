@@ -1,0 +1,26 @@
+"""Points to these tasks when Bazel fails to apply a patch."""
+
+load("@aspect//tips.axl", "TASK_SCREENS", "TIP_SHOW_FIRST", "TIP_SUGGESTION", "TipsTrait", "on_console_line", "tip_rule")
+load("./settings.axl", "EditPatchesSettings")
+
+PATCH_CONFLICT_TIP = "patch-conflict"
+PATCH_CONFLICT_PATTERN = r"Error applying patch (?P<directory>.+?)/(?P<patch>[^/]+\.patch):"
+
+def _impl(ctx: FeatureContext) -> None:
+    program = ctx.traits[EditPatchesSettings].program or "aspect"
+    ctx.traits[TipsTrait].rules.append(tip_rule(
+        id = PATCH_CONFLICT_TIP,
+        when = on_console_line(PATCH_CONFLICT_PATTERN),
+        group_by = ["directory", "patch"],
+        severity = TIP_SUGGESTION,
+        show = TIP_SHOW_FIRST,
+        surfaces = TASK_SCREENS,
+        title = "{{ patch }} no longer applies",
+        body = "`%s edit-patches check --patch-dir={{ directory }}` tells why, and gives the command to resolve it." % program,
+    ))
+
+EditPatches = feature(
+    display_name = "Edit patches",
+    summary = "Suggest how to resolve patches which Bazel fails to apply.",
+    implementation = _impl,
+)

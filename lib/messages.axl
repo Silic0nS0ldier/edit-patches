@@ -1,0 +1,14 @@
+"""Messages in the style of the built-in tasks. These go to stderr."""
+
+def info(ctx: TaskContext, message: str):
+    print(ctx.std.theme.paint("label.info", "INFO") + ": " + message)
+
+def warn(ctx: TaskContext, message: str):
+    print(ctx.std.theme.paint("label.warning", "WARNING") + ": " + message)
+
+def begin(ctx: TaskContext, phase: str, description: str):
+    """Starts a phase of the task, which the console's layout may show."""
+    ctx.task.phase(phase, description = description)
+    line = ctx.console.render("progress", text = description)
+    if line:
+        print(line)

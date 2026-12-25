@@ -1,0 +1,35 @@
+{
+    "indentWidth": 4,
+    "lineWidth": 120,
+    "useTabs": false,
+    "newLineKind": "lf",
+    "excludes": [
+        "**/.bazel",
+        "MODULE.bazel.lock",
+        ".devcontainer/devcontainer-lock.json"
+    ],
+    "shfmt": {
+        "indentWidth": 2
+    },
+    "exec": {
+        "cwd": "${configDir}",
+        "commands": [
+            {
+                "setupCommand": "buildifier --version",
+                "command": "buildifier -lint=off -path={{file_path}}",
+                "exts": ["aspect", "axl", "bazel", "bzl"]
+            },
+            {
+                "setupCommand": "ghafmt --version",
+                "command": "ghafmt -",
+                "exts": ["yml"]
+            }
+        ]
+    },
+    "plugins": [
+        "npm:@dprint/json@0.28.3",
+        "npm:@dprint/markdown@0.31.1",
+        "npm:@dprint/shfmt@0.4.0",
+        "npm:@dprint/exec@0.9.1/plugin.json@3d65dde97cc4ed73616d0d9c7c446cd2679e7064ff8c128b6a59cdb1a6d09863"
+    ]
+}

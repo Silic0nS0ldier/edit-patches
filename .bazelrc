@@ -1,0 +1,2 @@
+common --symlink_prefix=.bazel/
+common --lockfile_mode=error

@@ -1,0 +1,68 @@
+name: "CI"
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  # Releases are tested first.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      # Discovers what is cached.
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # One for each platform with an Aspect CLI and Git in MODULE.bazel.
+        runner:
+          - macos-26
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/bazel
+        with:
+          cache-save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: bazel test //...
+        id: test
+        run: bazel test //... --test_output=errors
+
+      - name: Upload test logs
+        if: ${{ !cancelled() && steps.test.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          include-hidden-files: true
+          name: test-logs-${{ matrix.runner }}
+          path: .bazel/testlogs/**/test.log
+
+  format:
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: facebook/install-dotslash@v2
+
+      - run: echo "$GITHUB_WORKSPACE/.devcontainer/dotslash" >>"$GITHUB_PATH"
+
+      - run: dprint check
+
+      # dprint only has it format.
+      - run: git ls-files -z -- '*.axl' '*.bazel' '*.bzl' '*.aspect' | xargs -0 -r buildifier -mode=check -lint=warn
+
+      - run: git ls-files -z -- '*.sh' | xargs -0 -r shellcheck

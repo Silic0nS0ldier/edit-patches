@@ -1,0 +1,53 @@
+"""Tells the commits made while editing from those of upstream."""
+
+load("./process.axl", "capture", "command_output")
+load("./working_dir.axl", "UPSTREAM_TAGS", "WorkingDir")
+
+def own_commits(ctx: TaskContext, working_dir: WorkingDir, options: list[str] = []) -> list[str]:
+    """The commits on the editing branch which are not from upstream, newest first."""
+    output = capture(ctx, "git", ["rev-list", "--topo-order"] + options + [
+        working_dir.branch,
+        "--not",
+        # The editing branch may have been pushed, for instance to propose the changes.
+        "--exclude=refs/remotes/origin/" + working_dir.branch,
+        "--glob=refs/remotes/origin",
+        "--glob=" + UPSTREAM_TAGS,
+        working_dir.base_commit,
+    ], working_dir.dir)
+    return [line for line in output.split("\n") if line != ""]
+
+def parent_commit(ctx: TaskContext, working_dir: WorkingDir, commit: str) -> str | None:
+    result = command_output(ctx, "git", ["rev-parse", "--verify", "--quiet", commit + "^"], working_dir.dir)
+    return result.stdout.strip() if result.code == 0 else None
+
+def new_base(ctx: TaskContext, working_dir: WorkingDir, commits: list[str]) -> str:
+    """The upstream commit which the given commits build upon, and may have been rebased onto."""
+    if commits:
+        return parent_commit(ctx, working_dir, commits[-1])
+    return capture(ctx, "git", ["rev-parse", working_dir.branch + "^{commit}"], working_dir.dir)
+
+def commits_outside(ctx: TaskContext, working_dir: WorkingDir, base: str) -> (list[str], list[str]):
+    """The commits which only, and those which also, change files outside of the subdirectory."""
+    if working_dir.sub_dir == "":
+        return [], []
+    outside, inside = [
+        capture(ctx, "git", [
+            "log",
+            "--no-show-signature",
+            "--format=%h %s",
+            base + ".." + working_dir.branch,
+            "--",
+            ":(top,%s)%s" % (magic, working_dir.sub_dir),
+        ], working_dir.dir).split("\n")
+        for magic in ["exclude,literal", "literal"]
+    ]
+    outside = [commit for commit in outside if commit != ""]
+    return [commit for commit in outside if commit not in inside], [commit for commit in outside if commit in inside]
+
+def is_tag(ctx: TaskContext, directory: str, ref: str) -> bool:
+    return command_output(ctx, "git", ["show-ref", "--verify", "--quiet", UPSTREAM_TAGS + ref], directory).code == 0
+
+def tag_at(ctx: TaskContext, directory: str, commit: str) -> str:
+    """The name of a tag for a commit, or the commit itself if there is none."""
+    tags = capture(ctx, "git", ["for-each-ref", "--points-at=" + commit, "--format=%(refname)", UPSTREAM_TAGS], directory)
+    return tags.split("\n", 1)[0].removeprefix(UPSTREAM_TAGS) or commit

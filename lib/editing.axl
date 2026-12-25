@@ -1,0 +1,98 @@
+"""Has the user edit the worktree which patches were applied to."""
+
+load("./commits.axl", "commits_outside", "new_base", "own_commits", "parent_commit")
+load("./patches.axl", "PatchSet")
+load("./paths.axl", "entry_path")
+load("./process.axl", "capture", "command_output", "run")
+load("./working_dir.axl", "WorkingDir", "editing_dir")
+
+def operation_in_progress(ctx: TaskContext, working_dir: WorkingDir) -> bool:
+    """Whether a `git am`, `git rebase` or similar has yet to be completed."""
+    for name in ["rebase-apply", "rebase-merge", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]:
+        path = capture(ctx, "git", ["rev-parse", "--git-path", name], working_dir.dir)
+        if ctx.std.fs.exists(entry_path(working_dir.dir, path)):
+            return True
+    return False
+
+def _run_interactive_shell(ctx: TaskContext, working_dir: WorkingDir) -> int:
+    shell = ctx.std.env.var("SHELL") or "sh"
+    code = ctx.std.process.command(shell) \
+        .current_dir(editing_dir(working_dir)).interactive(True).spawn().wait().code
+    return code if code != None else 1  # Killed by a signal.
+
+def resolve_interactively(ctx: TaskContext, working_dir: WorkingDir) -> bool:
+    return _run_interactive_shell(ctx, working_dir) == 0 and _wait_until_finished(ctx, working_dir)
+
+def editing_loop(ctx: TaskContext, working_dir: WorkingDir, patch_set: PatchSet) -> bool:
+    """Explains and opens a shell for editing. Returns whether to export the result."""
+    patch_count = len(patch_set.staged_files)
+    label = "no patches" if patch_count == 0 else (
+        "1 patch" if patch_count == 1 else str(patch_count) + " patches"
+    )
+    print("")
+    print(working_dir.base_commit + ".." + working_dir.branch + ":")
+    run(ctx, "git", [
+        "log",
+        working_dir.base_commit + ".." + working_dir.branch,
+        "--oneline",
+    ], working_dir.dir)
+    print("")
+    print("You are at %s with %s applied." % (working_dir.base_commit, label))
+    print('Use "git commit" to add to the patch set.')
+    print('Use "git cherry-pick" to add patches from a future release or unmerged PR.')
+    print('Use "git rebase -i %s" to delete, modify or merge patches.' % working_dir.base_commit)
+    print('Use "git rebase %s --onto <newbase>" to rebase the patches onto <newbase>.' % working_dir.base_commit)
+    print('Use "exit 0" to finish and re-export the patches.')
+    print('Use "exit 1" to cancel.')
+    print("")
+
+    if _run_interactive_shell(ctx, working_dir) != 0:
+        return False
+    return _wait_until_finished(ctx, working_dir)
+
+def _wait_until_finished(ctx: TaskContext, working_dir: WorkingDir) -> bool:
+    """Reopens the shell until what it leaves can be exported, or editing is cancelled."""
+    problem = _unfinished_reason(ctx, working_dir)
+    if problem == None:
+        return True
+    print("")
+    print(problem)
+    print('Use "exit 0" once done, or "exit 1" to cancel.')
+    print("")
+    if _run_interactive_shell(ctx, working_dir) != 0:
+        return False
+    return _wait_until_finished(ctx, working_dir)
+
+def _unfinished_reason(ctx: TaskContext, working_dir: WorkingDir) -> str | None:
+    """Why exporting the editing branch would lose changes or export those of others."""
+    if operation_in_progress(ctx, working_dir):
+        return "A git am, rebase, merge or cherry-pick is in progress in %s; complete it first." % working_dir.dir
+    head = command_output(ctx, "git", ["symbolic-ref", "--short", "HEAD"], working_dir.dir).stdout.strip()
+    if head != working_dir.branch:
+        return "%s must have %s checked out, as only its commits are exported." % (working_dir.dir, working_dir.branch)
+    status = capture(ctx, "git", ["status", "--porcelain"], working_dir.dir)
+    if status != "":
+        return "Commit or clean the changes in %s first:\n%s" % (working_dir.dir, status)
+
+    commits = own_commits(ctx, working_dir)
+    merges = own_commits(ctx, working_dir, ["--merges"])
+    if merges:
+        return "Merge commits cannot be exported as patches; rebase instead:\n" + "\n".join(merges)
+    if commits and parent_commit(ctx, working_dir, commits[-1]) == None:
+        return "Commit %s replaces the source rather than building upon it. Add changes on top of %s instead." % (
+            commits[-1],
+            working_dir.base_commit,
+        )
+    outside, _ = commits_outside(ctx, working_dir, new_base(ctx, working_dir, commits))
+    if outside:
+        return "These commits only change files outside of %s, which are not part of the patches; remove them first:\n%s" % (
+            working_dir.sub_dir,
+            "\n".join(outside),
+        )
+    return None
+
+def require_finished(ctx: TaskContext, working_dir: WorkingDir):
+    """Ends the task unless the editing branch is ready to be exported."""
+    problem = _unfinished_reason(ctx, working_dir)
+    if problem != None:
+        ctx.std.process.exit(1, problem)

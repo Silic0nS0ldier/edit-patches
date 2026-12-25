@@ -1,0 +1,42 @@
+"""Path manipulation and temporary directories."""
+
+load("./errors.axl", "UserError")
+
+def basename(path: str) -> str:
+    parts = [part for part in path.split("/") if part != ""]
+    return parts[-1] if parts else ""
+
+def dirname(path: str) -> str:
+    return path.rpartition("/")[0]
+
+def entry_path(directory: str, path: str) -> str:
+    return path if path.startswith("/") else directory + "/" + path
+
+def is_file(ctx: TaskContext, path: str) -> bool:
+    return ctx.std.fs.exists(path) and ctx.std.fs.metadata(path).is_file
+
+def existing_path(ctx: TaskContext, path: str) -> str:
+    """Resolves a path and the symbolic links in it, failing if it does not exist."""
+    resolved = ctx.std.fs.try_canonicalize(path)
+    if resolved == None:
+        fail(UserError("No such file or directory: " + path))
+    return resolved
+
+def new_directory(ctx: TaskContext, path: str) -> str:
+    """Resolves a path which need not exist yet."""
+    if not path.startswith("/"):
+        path = ctx.std.env.current_dir() + "/" + path
+    parts = [part for part in path.split("/") if part not in ["", "."]]
+    for count in range(len(parts), -1, -1):
+        existing = ctx.std.fs.try_canonicalize("/" + "/".join(parts[:count]))
+        if existing != None:
+            if ".." in parts[count:]:
+                break
+            return "/".join([existing.removesuffix("/")] + parts[count:])
+    fail(UserError("Unable to resolve " + path))
+
+def temporary_dir(ctx: TaskContext, prefix: str, parent: str = "") -> str:
+    """A directory which is removed when the task ends, by default where the system keeps those."""
+    path = ctx.std.fs.mkdtemp(prefix = prefix, parent = parent)
+    ctx.defer(catch, ctx.std.fs.remove_dir_all, path)
+    return path
